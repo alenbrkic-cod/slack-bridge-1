@@ -21,15 +21,18 @@ import { AddToSlack, LOCAL_RETURN, SIGNIN_FILE, askForSignin, keepHeader, nextSi
 
 const CREATED = 'created-app.json' // { appId, name, at, signin?, previous? }: the app made here, until it connects
 const SAVED = 'slack-app.json' // SlackApp.jsx's remembered app id
-// { by, at, outcome? }: the window making an app right now. One OK on the
+// { by, at, n, outcome? }: the window making an app right now. One OK on the
 // configuration token wakes every window waiting for it, and Slack makes a new
-// app for every apps.manifest.create, so only the window holding this creates;
-// the others follow it. Releasing it (by: '') carries the create's outcome in
-// the same write, so a follower learns what happened even when saving
-// created-app.json failed: { kind: 'made', entry }, 'none' (Slack refused, so
-// no app was made) or 'unknown' (Slack may have made one). A claim older than
-// CLAIM_MS was left by a window that closed mid-way (one create's calls end
-// well within it), and says nothing about whether Slack made an app.
+// app for every apps.manifest.create, so only the window holding this creates.
+// Releasing it (by: '') carries the create's outcome in the same write, so
+// other windows learn what happened even when saving created-app.json failed:
+// { kind: 'made', entry }, 'none' (Slack refused, so no app was made) or
+// 'unknown' (Slack may have made one). A claim older than CLAIM_MS was left by
+// a window that closed mid-way (one create's calls end well within it), and
+// says nothing about whether Slack made an app. n counts every claim and
+// release: a Create press notes it when pressed, so whether it follows a
+// holder or reaches the claim after a release, a create that settled during
+// the press decides it (claimCreate), never a second create.
 const CLAIM = 'creating.json'
 const CLAIM_MS = 6 * 60 * 1000
 const CONFIG_TOKEN_PAGE = 'https://api.slack.com/apps'
@@ -49,30 +52,45 @@ const CREATE_REQUEST = (() => {
 
 const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 
-// Takes the create claim for this window, answering false while another
-// window holds a fresh one. Only an answer the server confirmed counts.
-async function claimCreate(by) {
-  const storage = window.mobius.storage
+// The claim as the server has it now.
+async function readClaim() {
+  const { value, version, offline } = await window.mobius.storage.getWithVersion(CLAIM)
+  if (offline) throw new Problem('network', 'Möbius couldn’t check whether another Slack Bridge window is creating the app. Try again.')
+  return { value: value || null, version, n: value?.n || 0 }
+}
+
+const holding = (value) => !!value?.by && Date.now() - (value.at || 0) < CLAIM_MS
+
+// What a create that ended in another window means here: a released claim's
+// outcome; an expired one, or one with none, can't tell.
+const endedAs = (value) => (!value?.by && value?.outcome) || { kind: 'unknown' }
+
+// Takes the create claim for the press that noted n = base. Answers 'took';
+// 'held' while another window holds it (or the write isn't confirmed); or
+// { outcome } when another window's create ended since the press, with an
+// app made or perhaps made: that decides the press instead of a second create.
+// One that made no app leaves the press free to create.
+async function claimCreate(by, base) {
   for (let tries = 0; tries < 2; tries += 1) {
-    const { value, version, offline } = await storage.getWithVersion(CLAIM)
-    if (offline) return false
-    if (value?.by && value.by !== by && Date.now() - (value.at || 0) < CLAIM_MS) return false
+    const { value, version, n } = await readClaim()
+    const mine = value?.by === by
+    if (!mine && holding(value)) return 'held'
+    if (!mine && n > base && endedAs(value).kind !== 'none') return { outcome: endedAs(value) }
     try {
-      const sent = await storage.durableWrite(CLAIM, { by, at: Date.now() }, version ? { ifMatch: version } : { ifNoneMatch: true })
-      return sent?.durability === 'synced'
+      const sent = await window.mobius.storage.durableWrite(CLAIM, { by, at: Date.now(), n: n + 1 }, version ? { ifMatch: version } : { ifNoneMatch: true })
+      return sent?.durability === 'synced' ? 'took' : 'held'
     } catch (err) {
       if (err?.code !== 'conflict') throw err
       // Someone wrote it between the read and the write: read it again.
     }
   }
-  return false
+  return 'held'
 }
 
 async function releaseCreate(by, outcome) {
-  const storage = window.mobius.storage
-  const { value, version } = await storage.getWithVersion(CLAIM)
+  const { value, version, n } = await readClaim()
   if (value?.by !== by || !version) return
-  await storage.durableWrite(CLAIM, { by: '', at: Date.now(), outcome }, { ifMatch: version }).catch(() => {})
+  await window.mobius.storage.durableWrite(CLAIM, { by: '', at: Date.now(), n: n + 1, outcome }, { ifMatch: version }).catch(() => {})
 }
 
 // Slack, or Möbius before sending, refused it: no app was made.
@@ -338,27 +356,26 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
   // Another window holds the create claim: follow it to the app it makes
   // instead of making a second one. Create is offered again only when that
   // window said no app was made.
+  // Another window's create ended during this press: show the app it made,
+  // or say what happened; never create a second one from this press.
+  function settle(outcome) {
+    press.current = null; setWaiting(false); setPhase('idle')
+    if (outcome?.kind === 'made' && outcome.entry?.appId) { setCreated(outcome.entry); setMessage(''); return }
+    setMessage(outcome?.kind === 'none'
+      ? `Another Slack Bridge window’s create made no app${outcome.why ? `: ${outcome.why}` : '.'} Press Create in Slack to try again.`
+      : 'Another Slack Bridge window stopped creating the app, and Möbius can’t tell whether Slack made it. Check Slack’s apps page before pressing Create in Slack again.')
+  }
+
   async function follow(current) {
     setWaiting(true); setMessage('Another Slack Bridge window is creating the app. This one shows it once it’s made.')
-    const end = (words, entry = null) => {
-      press.current = null; setWaiting(false); setPhase('idle'); setMessage(words)
-      if (entry) setCreated(entry)
-    }
     while (current()) {
       // The claim first, then the app: a release seen here was written after
       // any app the other window saved.
-      const claim = await window.mobius.storage.getWithVersion(CLAIM).catch(() => null)
+      const claim = await readClaim().catch(() => null)
       const made = claim && await window.mobius.storage.getWithVersion(CREATED).catch(() => null)
       if (!current()) return
-      if (made?.value?.appId) { end('', made.value); return }
-      const held = claim?.value?.by && Date.now() - (claim.value.at || 0) < CLAIM_MS
-      if (made && !held) {
-        const outcome = claim.value?.by ? null : claim.value?.outcome // an expired claim says nothing
-        if (outcome?.kind === 'made' && outcome.entry?.appId) end('', outcome.entry)
-        else if (outcome?.kind === 'none') end(`The other window’s create made no app${outcome.why ? `: ${outcome.why}` : '.'} Press Create in Slack to try again.`)
-        else end('The other window stopped, and Möbius can’t tell whether Slack made an app. Check Slack’s apps page before pressing Create in Slack again.')
-        return
-      }
+      if (made?.value?.appId) { settle({ kind: 'made', entry: made.value }); return }
+      if (made && !holding(claim.value)) { settle(endedAs(claim.value)); return }
       await new Promise((resolve) => setTimeout(resolve, 2000))
     }
   }
@@ -373,6 +390,10 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
     let claimed = false
     let outcome = { kind: 'none' } // what the claim's release tells other windows
     try {
+      // Where creating stood when pressed: a create another window ends after
+      // this decides this press.
+      const base = create ? (await readClaim()).n : 0
+      if (!current()) return
       if (!(await allowed(create, current))) return
       // Asked once on opening; an answer still on its way counts as "paste tokens".
       const redirectUri = redirect || null
@@ -380,9 +401,11 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
       await slackCall(token, CONFIG_KEY, 'apps.manifest.validate', { manifest })
       if (!current()) return
       if (!create) { setPhase('checked'); setMessage('Slack is happy with these settings.'); return }
-      claimed = await claimCreate(windowId.current)
+      const turn = await claimCreate(windowId.current, base)
+      claimed = turn === 'took'
       if (!current()) return
-      if (!claimed) { await follow(current); return }
+      if (turn === 'held') { await follow(current); return }
+      if (!claimed) { settle(turn.outcome); return }
       // Another window may have made one just before this one took the claim.
       const made = await window.mobius.storage.getWithVersion(CREATED)
       if (!current()) return

@@ -549,8 +549,13 @@ once the token is allowed the confirmation asks for **Delete for good** again.
 A wait belongs to its press, so a card that went away (a Slack app connected
 meanwhile, or the window closed) sends nothing on a late OK. One OK wakes every
 window waiting for it, so a window takes `creating.json` (a create-only write)
-before `apps.manifest.create`; another window that finds it held follows it to
-the app it made instead of making a second one. After a failed key check the job waits 10 minutes before asking
+before `apps.manifest.create`, and releases it with the outcome (app made, no
+app made, or unknown) in the same write. A Create press notes the claim's count
+of claims and releases when pressed; a create that ended in another window
+since then decides the press, whether it found the claim held and followed it or
+reached it after the release: it shows the app made, or, when Slack may have
+made one, says to check Slack first. Only a create that made no app leaves it
+free to create. After a failed key check the job waits 10 minutes before asking
 the vault again, unless the window saw every key allowed since: while a key
 waits on the owner the window re-asks every 5 seconds, and once all are
 allowed while the job reports `needs_keys` it writes `keys-allowed.json`
