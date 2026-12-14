@@ -1534,11 +1534,22 @@ class Bridge:
                             "the answer back." + self.link_suffix(chat_id))
           return
         continue
-      if not core.chat_is_idle(chat) or chat.get("pending_question_id"):
+      idle = core.chat_is_idle(chat)
+      waiting_for_approval = any(
+        r.get("kind") == "approval" and not r.get("muted")
+        for r in chat.get("owner_requests") or []
+      )
+      owner_pending = waiting_for_approval or chat.get("pending_question_id")
+      if not idle or owner_pending:
         last_busy = time.time()  # working, or waiting on the owner's card
-      hold = core.google_hold(chat)
-      await self.tell_google_hold(thread, chat, hold)
-      if hold or not core.chat_is_idle(chat):
+      hold = None
+      try:
+        hold = core.owner_hold(chat)
+        await self.tell_owner_hold(thread, chat, hold)
+      except Exception as exc:  # noqa: BLE001 - a best-effort notice must not cost the reply
+        self.state.log(where=thread["channel"], chat_id=chat_id, outcome="approval notice failed",
+                       detail=type(exc).__name__)
+      if hold or not idle:
         if running:
           await self.stream(thread, chat)
         continue
@@ -1557,15 +1568,14 @@ class Bridge:
       cards = [(core.APPROVAL, item) for item in asked] + [(core.SUGGESTION, item) for item in suggested]
       if not text and not cards:
         text = "(no written answer)"
-      if any(r.get("kind") == "approval" and not r.get("muted")
-             for r in chat.get("owner_requests") or []):
+      if waiting_for_approval:
         text += ("\n\n_Waiting for the Möbius owner to approve this in Möbius._"
                  + self.approval_link_suffix(chat_id))
       if reply.asks_owner or chat.get("pending_question_id"):
         text += ("\n\n_Waiting for the Möbius owner to answer a question in Möbius._"
                  + self.link_suffix(chat_id))
       thread["posted"] = (list(posted) + [reply.message_id])[-50:]
-      if reply.asks_owner or chat.get("pending_question_id"):
+      if reply.asks_owner or owner_pending:
         thread["owner_wait"] = True  # this answer's time is the owner's, not the bot's
         live = thread.pop("stream", None) or {}
         await self.post(thread["channel"], thread["thread_ts"], text.strip(),
@@ -3029,7 +3039,7 @@ class Bridge:
       self.state.log(outcome="release watch problem", detail=f"{watch['name']}: {problem}")
     seen["problem"] = problem
 
-  async def tell_google_hold(self, thread: dict, chat: dict, hold: dict | None) -> None:
+  async def tell_owner_hold(self, thread: dict, chat: dict, hold: dict | None) -> None:
     """Link to the open owner-only card; update the notice when it closes.
 
     Keep the existing persisted keys so a job restart can still settle notices
@@ -3037,22 +3047,23 @@ class Bridge:
     """
     notice = thread.get("google_notice")
     if notice and chat.get("pending_question_id") != notice["question_id"]:
-      text = core.google_hold_closed_text(notice, core.google_hold_answer(chat, notice["question_id"]))
+      text = core.owner_hold_closed_text(notice, core.owner_hold_answer(chat, notice["question_id"]))
       if notice.get("ts"):
         try:
           await self.slack("chat.update", {
             "channel": thread["channel"], "ts": notice["ts"], "text": core.fallback_text(text),
             "blocks": [{"type": "markdown", "text": text}],
           }, as_json=True)
-        except SlackError as exc:
-          self.state.log(where=thread["channel"], outcome="approval update failed", detail=str(exc)[:200])
+        except Exception as exc:  # noqa: BLE001 - a closed card's notice is best-effort
+          detail = str(exc)[:200] if isinstance(exc, SlackError) else type(exc).__name__
+          self.state.log(where=thread["channel"], outcome="approval update failed", detail=detail)
       thread.pop("google_notice")
       self.state.save()
 
     told = thread.setdefault("google_holds", [])
     if not hold or hold["question_id"] in told:
       return
-    text = core.google_hold_text(hold) + self.approval_link_suffix(thread["chat_id"])
+    text = core.owner_hold_text(hold) + self.approval_link_suffix(thread["chat_id"])
     fallback = core.fallback_text(text)
     if link := self.chat_link(thread["chat_id"]):
       fallback += f" <{link}|Open approval in Möbius>"
@@ -3063,10 +3074,14 @@ class Bridge:
       }, as_json=True)
     except SlackError as exc:
       self.state.log(where=thread["channel"], outcome="approval notice failed", detail=str(exc)[:200])
-      return  # retry on the next poll while the approval is open
+      code = str(exc).removeprefix("chat.postMessage: ")
+      if code not in {"not_in_channel", "channel_not_found", "is_archived"}:
+        return  # try again on the next poll while the approval is open
+      # Repeating this post won't make the thread reachable for this card.
+    else:
+      thread["google_notice"] = {**hold, "ts": (sent or {}).get("ts", "")}
     told.append(hold["question_id"])
     del told[:-20]
-    thread["google_notice"] = {**hold, "ts": (sent or {}).get("ts", "")}
     self.state.save()
 
   async def publish_releases(self, watches: list[dict]) -> None:
