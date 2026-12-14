@@ -209,9 +209,10 @@ async function keyAsk(token, body) {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-// Where the owner answers a key request: Möbius's window over this app, or,
-// where Möbius draws none (the app opened on its own page), Settings › Keys.
-export const ANSWER_WHERE = 'in the window over this app (or under Settings › Keys in Möbius, if no window shows)'
+// Where the owner answers this app's key request: only Möbius's window over
+// the app, which the Möbius workspace draws. Settings › Keys answers agents'
+// requests, not an app's, and the app's own page draws no window.
+export const ANSWER_WHERE = 'in the window over this app (if no window shows, as on this app’s own page, open Slack Bridge in Möbius: the window shows there)'
 
 // Asks to borrow the configuration token and, while the owner answers
 // (pasting the token there if it's new), waits for that answer, so the button
@@ -286,7 +287,21 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
   const [waiting, setWaiting] = useState(false) // a check waits for the owner's OK on the token
   const live = useRef(true)
   const press = useRef(null) // the Check press a wait belongs to; Stop waiting clears it
+  // The bot a check and its plan were made for (index.jsx passes the signed-in
+  // key once Add to Slack signs in). A check or plan for another bot is
+  // dropped, with the app it found or remembered, so nothing it offers is
+  // sent to the wrong app.
+  const botNow = useRef(botKey)
+  botNow.current = botKey
+  const botSeen = useRef(botKey)
   useEffect(() => () => { live.current = false }, [])
+  useEffect(() => {
+    if (botSeen.current === botKey) return
+    botSeen.current = botKey
+    press.current = null
+    setWaiting(false); setPlan(null); setManifest(null); setAppId(''); setStale(''); setReinstall(false)
+    setPhase('idle'); setMessage('')
+  }, [botKey])
 
   function stopWaiting() {
     press.current = null
@@ -311,7 +326,8 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
   const check = useCallback(async () => {
     const mine = {}
     press.current = mine
-    const current = () => live.current && press.current === mine
+    const bot = botKey
+    const current = () => live.current && press.current === mine && botNow.current === bot
     setPhase('checking'); setMessage('')
     try {
       const status = await waitForConfigKey(token, CONFIG_REQUEST, {
@@ -330,9 +346,11 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
         return
       }
       setMessage('')
-      const id = appId || await findAppId(token, botKey)
+      const id = appId || await findAppId(token, bot)
+      if (!current()) return
       setAppId(id)
       const exported = await slackCall(token, CONFIG_KEY, 'apps.manifest.export', { app_id: id })
+      if (!current()) return
       setManifest(exported.manifest)
       setPlan(planUpdate(exported.manifest, needs))
       setPhase('ready')
@@ -356,10 +374,22 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
 
   async function save() {
     if (!plan?.next) return
+    const bot = botKey
+    const id = appId
     setPhase('saving'); setMessage('')
     try {
+      // The app checked must be the one the bridge's bot belongs to now: a
+      // remembered app id, or a check from before the bot changed, isn't proof.
+      const now = await findAppId(token, bot)
+      if (!live.current || botNow.current !== bot) return
+      if (now !== id) {
+        setPlan(null); setManifest(null); setAppId('')
+        setPhase('error')
+        setMessage('The bridge’s bot belongs to a different Slack app than the one checked, so nothing was changed. Check again.')
+        return
+      }
       const result = await slackCall(token, CONFIG_KEY, 'apps.manifest.update', {
-        app_id: appId, manifest: JSON.stringify(plan.next),
+        app_id: id, manifest: JSON.stringify(plan.next),
       })
       setReinstall(!!result.permissions_updated)
       setManifest(plan.next)

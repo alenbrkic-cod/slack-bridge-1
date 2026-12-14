@@ -540,8 +540,8 @@ after a button press (**Add Slack tokens**, **Add app-level token**, step
 1's **Allow**, or **Create in Slack** itself), never on opening the app, so the
 vault's window never covers the steps. When Create, Delete or the permissions
 check has to wait for the owner to allow `slack-config-token`, the card says
-so (and that Settings › Keys answers it where no window shows, as on the app's
-own page) and reads the answer again every 2 seconds while the app is on
+so (and, as on the app's own page where Möbius draws no key window, to open
+Slack Bridge in Möbius, the only place an app's key request is answered) and reads the answer again every 2 seconds while the app is on
 screen. Create and the checks then carry on by themselves, with no second
 press, and **Stop waiting** leaves the wait; three failed reads in a row end it
 with the reason. Delete only waits: the vault's window covers **Keep it**, so
