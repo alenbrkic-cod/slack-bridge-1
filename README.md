@@ -23,6 +23,10 @@ Replies in that thread continue the same conversation.
   refuses the table that message is posted as Markdown). If
   the agent needs the owner's own decision (a card), Slack gets a link to open
   it in Möbius.
+- Links in an answer to a page of this Möbius (such as `/shell/?app=…`, a
+  Pages page or a chat) are posted with this Möbius's full web address, so they
+  open from Slack; code is left as written. They still need someone signed in
+  to this Möbius.
 
 ## Files
 
@@ -298,10 +302,70 @@ when a teammate asks for it.
 - **Limited people** can't reach your calendar. Their meeting requests go to
   you for approval like any other task.
 
-This needs Google Calendar connected in Möbius (**Settings › Google**) and a
-Möbius that lets an app's chats use a connection it declares: the manifest
-asks only for `google/calendar` and `google/gmail` (`agent.connections`),
-never Drive, and Möbius gives them to the bridge's Full chats only.
+This needs **Google Meet meetings** turned on in the app's **Integrations**
+page, and Google Calendar connected in Möbius (**Settings › Google**).
+
+## Integrations
+
+Meetings and email use your Google account, so each stays off until you turn
+it on. The **Integrations** page lists **Google Meet meetings** (Google
+Calendar) and **Email from your Gmail**, each with **Turn on**. Pressing it
+opens Möbius's own sheet asking you to allow Slack Bridge that one connection;
+from then on the bridge's Full chats get it. **Turn off** needs no
+confirmation and stops any Slack chat using it. Möbius never asks about Google
+when you first open the app.
+
+If Google isn't connected to Möbius yet, **Turn on** connects it first, in two
+steps: **Connect Google** opens **Settings › Google**, where you set up
+Möbius's Google sign-in. When you come back with it connected, the page goes
+straight on to the allow sheet. The page remembers which one you were turning
+on for two hours (in the app's storage, `integration-connecting.json`), even if
+Settings replaces the app's frame, and the app then opens on Integrations. A connection that is on while
+Google is signed out shows **Connect Google** next to **Turn off**.
+
+From 0.27.0 the manifest lists both as `agent.optional_connections` (never
+Drive), so Möbius gives them to the bridge's Full chats only once you allow
+each. If you allowed Google Calendar and Gmail for an earlier version, they
+stay on after the update.
+
+### Who can use each integration
+
+Each integration's page has **Who can use it?**: **Everyone with full
+access** (the default) or **Only people you choose**, with a tick list of the
+people who have Full. The choice is saved in `integrations.json`, which only
+the window writes; the job reads it for every Full person's message, so a
+change applies to the next one. A Full person kept from an integration gets
+their own chat for that thread (`<scope>:without-gmail`, for example), started
+with `agent_access: {"connections": [...]}` naming only the integrations they
+may use, so Möbius never gives that chat the others, and they never continue a
+chat that has them. If the choices can't be read, no Full chat starts (the
+person is told Möbius can't check access). A saved choice the job can't
+interpret (any file without an `audiences` table, a bare `{}` included, an
+entry without a known `who`, chosen people that aren't a list of `{"id"}`)
+keeps that integration from everyone; only one never saved (no file, or no
+entry in a saved table) is for everyone, and Integrations reads it the same way
+and asks the owner to choose again. Just before a turn is sent the person's
+access and the integrations they may use are decided again, as one decision:
+if either changed while the message waited (looking people up, attaching
+files), the message goes to the chat for the new decision, or isn't sent.
+Integrations saves each edit against the file as it is saved now, written only
+if nobody wrote it since (`If-Match`, or create-only when there was no file),
+so an edit from an older window never restores a choice changed elsewhere; when
+the integration it changes was changed elsewhere (or a delete reset it),
+nothing is saved and the page shows the saved choice. This needs a Möbius that accepts a
+chat naming only some connections; an older one refuses it, and the bridge
+then tells the person it can't start rather than handing out a kept
+integration.
+
+Limited people never get an integration, whichever is chosen: Möbius gives
+their confined chats none of the owner's connections. Tasks the owner
+approves, schedules the owner gave full access, and read-along tickets keep
+every integration that is on. A Send pressed on an email draft goes through
+the chat that drafted it, whoever presses it: anyone with Full access may press
+Send on a draft, including people Gmail isn't chosen for and drafts written
+before the choice changed, because Send approves an email someone allowed
+drafted rather than giving the presser Gmail. Integrations says so under
+**Only people you choose** for Gmail.
 
 ## Email
 
@@ -330,7 +394,8 @@ straight away, even when someone asks plainly:
 - **Limited people** never reach Gmail, and the one-off chats that carry out
   an approval only send the email that was approved.
 
-This needs Gmail connected in Möbius (**Settings › Google**).
+This needs **Email from your Gmail** turned on in **Integrations**, and Gmail
+connected in Möbius (**Settings › Google**).
 
 ## Scheduled posts
 
@@ -392,11 +457,12 @@ watch with `"paused": true` is skipped.
 ## The window
 
 A pinned header shows the app and whether it's connected. On wide windows a
-side menu (Home, Channels, Scheduled tasks, Skills, Team, Usage,
+side menu (Home, Channels, Scheduled tasks, Skills, Team, Integrations, Usage,
 Logs, with Settings at its foot) and the page scroll on their own; below 980px
 the menu becomes one bar of icons under the header, with Settings in it. Home
-keeps the connection and **Waiting for your OK**; the Slack tokens and Slack app
-setup are under Settings. Logs lists the latest requests, 20 at first and 20
+keeps the connection and **Waiting for your OK**, and **Create new app** while
+no Slack app is connected; the Slack tokens, the Slack app's settings and
+**Delete Slack app** are under Settings. Logs lists the latest requests, 20 at first and 20
 more per **Show more**; the bridge keeps the latest 100.
 
 **Scheduled tasks** lists each schedule as one row: its title and when it runs
@@ -439,11 +505,12 @@ itself once Möbius allows it (mobius-os/mobius#2451).
 
 ## Requirements
 
-From 0.17.0 the manifest declares the Google Calendar connection, and from
-0.24.0 Gmail too (`agent.connections`), so the bridge installs only on a Möbius that lets an
-app's chats use the connections it declares. An older Möbius refuses the
-manifest ("mobius.json `agent` must be an object with scope, allow_tools and
-reason"): update Möbius first, or stay on 0.16.0.
+From 0.27.0 the manifest lists Google Calendar and Gmail as
+`agent.optional_connections`, so the bridge installs only on a Möbius that
+lets an app ask for a connection when a feature needs it. An older Möbius
+refuses the manifest ("mobius.json `agent` must be an object with scope,
+allow_tools, reason and connections"): update Möbius first, or stay on 0.26.1,
+which asks for both when the app is first opened.
 
 Limited, reading along, learning and web-only scheduled posts rely on
 Möbius confining one app chat: the bridge creates the chat with `agent_access` and
@@ -455,18 +522,139 @@ owner gave full access, work on any Möbius that installs this version.
 
 ## Setup
 
-**Create new app** (at the top of Settings; folded away once the bridge is connected, where it replaces the current app) makes the
+**Create new app** (on Home, shown only while no Slack app is connected) makes the
 bridge's Slack app in one step, the way Slack Bot Maker creates its bots from
 its Möbius agent template: name it, press **Create in Slack**, and Slack's app
 manifest API (`apps.manifest.validate`, then `apps.manifest.create`) creates
 it with Socket Mode, Interactivity, the Messages tab, and every bot scope and
-event the bridge needs. It borrows a Slack configuration token
-(`slack-config-token`, the same key Slack Bot Maker uses) from the key vault for
-just those two methods. The card then lists the remaining steps: install it,
+event the bridge needs. The name defaults to `Mobius`, and right after
+creating, `apps.icon.set` gives the new app the Möbius icon (if Slack refuses
+it, the card says where to add one by hand). It borrows a Slack configuration
+token (`slack-config-token`, the same key Slack Bot Maker uses) from the key
+vault for just those three methods. The card then lists the remaining steps: install it,
 generate its app-level token, and add both tokens. It remembers the new app in
-`created-app.json` until the bridge connects. An app made while another is
-connected is marked `replacing`: its steps say to swap the new tokens into
-`slack-bot-token` and `slack-app-token` in Settings › Keys, and stay until hidden.
+`created-app.json` until the bridge connects, and then the card disappears.
+To drop a made app and start another, **Delete it and start over** on the card
+deletes it in Slack (see **Delete Slack app** below). Keys are asked for only
+after a button press (**Add Slack tokens**, **Add app-level token**, step
+1's **Allow**, or **Create in Slack** itself), never on opening the app, so the
+vault's window never covers the steps. After a failed key check the job waits 10 minutes before asking
+the vault again, unless the window saw every key allowed since: while a key
+waits on the owner the window re-asks every 5 seconds, and once all are
+allowed while the job reports `needs_keys` it writes `keys-allowed.json`
+(`{"at": ms}`, once per wait). A note newer than the failed check ends the
+wait on the job's next run. If an app made for Add to Slack comes back without its client
+kept, nothing is saved; the form says so, offers to delete it (or open it in
+Slack), and the owner presses Create in Slack again.
+When Slack rejects the configuration token (`token_expired`, `invalid_auth` or
+`token_revoked`), Create, Delete and the permissions check ask Möbius for a fresh value
+(`POST /api/keys/requests` with `renew: true`): the owner pastes it in a window
+over the app, and the app presses the same button again by itself. On Not now
+a **Paste a fresh token** button asks again. This needs a Möbius whose vault
+takes `renew`.
+To move to a different Slack app later, swap its tokens into `slack-bot-token`
+and `slack-app-token` in Settings › Keys.
+**Delete Slack app** (Settings, and the setup cards) deletes the app through
+`apps.manifest.delete`, then gives up the keys holding its tokens
+(`POST /api/keys/<key>/give-up`): always `slack-config-token` (Slack expires
+it after 12 hours anyway; Create new app asks for a fresh one when pressed),
+and the app's own keys right when Slack confirms the delete, while the window
+that asked still holds the operation (so no other window can record or clean
+it up first): the hold is renewed before the keys are looked up and checked
+again right before they are given up, and they go only when they are still
+the ones read before asking Slack: the Add to Slack sign-in recorded for
+that app in `bot-key.json`, and, when the bridge's status confirms its socket
+and bot key are that app's (`bot.app` with `bot.verified`), `slack-app-token`
+and the bot key it uses. Key names are reused by the next app and Möbius can't
+tell an app whether a key still holds the value it saw, so a delete settled
+later (after a lost answer, Slack not finding the app, or Finish cleanup)
+gives up only the configuration token and names the app's other keys, to
+delete in Settings › Keys if they still hold its tokens. Möbius deletes
+each key unless another app, your agents or a site you allowed still use it;
+then only Slack Bridge stops using it. On a Möbius without give-up, the message
+after deleting names the keys to delete in Settings › Keys instead.
+`bot.app` comes from the `connection_info.app_id` in Slack's Socket Mode
+`hello` (the `app_id` in the socket address is hashed). When the app the job
+remembers has no recorded sign-in, a run opens a short socket to read that
+hello before choosing the bot key, so a deleted or replaced app is noticed.
+The job also asks Slack which app the bot key belongs to (`bots.info`), since
+`auth.test` only proves the key works. If that isn't the socket's app, the run
+stops and says so instead of answering anyone, and the status publishes
+`bot.app` (with `bot.verified`) only once the two match.
+Every delete also clears the team. The window first writes `team-reset.json`
+(`{"at": ms, "op": id}`, the delete operation's id, which is what names the
+reset; the window's clock need not move forward): from then until the job marks it `done_at`, the job sends no
+Slack message on and Integrations turns nothing on. Grants and resets are
+ordered through that one file: a grant holds it (`{"grant": {id, at}}`) while it
+is saved and is refused while a reset is pending, and a reset starts only once
+no grant holds it, each written only over the version read from the server. A
+grant saved before a reset is one the reset withdraws. A grant waits out
+another grant's live hold rather than taking it over, and one whose save
+outlasted its hold, landing after a reset began (pending or done), is withdrawn
+by the page itself (only a grant whose save went through). Möbius saves the
+grant, so a grant slower than its hold can still land out of order. It then empties the Team page's
+decisions (`access.json`) and who may use each integration
+(`integrations.json`) and marks the file `cleared`. On its next run after
+that, the job forgets the workspace members and access requests it remembers,
+publishes the emptied list, and turns off every optional connection the app
+was allowed (Gmail, Google Calendar), once per reset, then marks the file
+`done_at`. Channels, skills and schedules stay. Home then looks like a fresh
+install, led by Create new app, until another Slack app connects.
+Each delete is one operation in `delete-cleanup.json` (`op`, the app, and a
+phase), saved before Slack is asked: `asked` while Slack's answer is unknown,
+`unsure` when Slack couldn't find the app, `deleted` once a cleanup is owed;
+no file means settled. Every change re-reads it from the server and writes
+over exactly that version, only for its own `op` in the phase it expects, and
+every write counts only once Möbius accepted it (a synced `durableWrite`). Only
+a definite refusal closes an `asked` operation: Slack's own answer (HTTP 200
+with `ok`), or the vault refusing before it sent anything (`X-Vault-Denied`
+without `X-Vault-Key`). A lost or unreadable answer, a gateway error, or a
+vault failure after sending keeps it. While the asking window waits for
+Slack it holds the operation (`sending`, up to 330 seconds, past the vault's
+300-second limit for a request), so no other window closes or replaces it
+meanwhile. Closing an operation leaves its outcome in the file's history
+(`cleaned`, or `kept` when nothing was done), so a success that still arrives
+after the operation was closed or replaced records the cleanup it owes only
+when no cleanup has finished, or is owed, for that Slack app: a deleted Slack
+app never comes back, so one finished cleanup settles every attempt to delete
+it, and a later answer is consumed with nothing run again. The apps whose
+cleanup finished are kept in `cleanedApps`, apart from the bounded history and
+never trimmed, so that fact never ages out. Otherwise the owner says
+whether the app is gone (**It's deleted: clean up here**, or **It's still
+there**), right away or when the app next opens. The cleanup is claimed by one
+runner at a time. Each step's writes are planned first and saved in the
+operation, each over the version read then, and every run carries out that same
+plan, so a write already made (or a file changed since) is never written
+again. A step counts as done only when planning it again finds nothing left to
+write (a Team save that won meanwhile is cleared again, or the step stays
+owed), and the reset note is marked `cleared` only for this operation's id; if a step fails, the
+delete says so and offers **Finish cleanup**, and the app finishes it when it
+next opens, without asking Slack again. An action from a screen that is out of
+date (an operation already settled, or replaced) changes nothing and shows the
+operation as it is now.
+Without a known app, Delete asks Slack which app the bot key names before it
+shows the confirmation, and that exact app is what it deletes: if the key names
+another app by then, or can't be checked, nothing is deleted and Delete has to
+be pressed again. **Keep it** withdraws the press even while Möbius waits for a
+fresh configuration token: a token saved afterwards deletes nothing.
+An app already deleted in Slack (on api.slack.com) makes `apps.manifest.delete`
+answer `app_not_found` or `invalid_app_id`, but so does a configuration token
+that can't manage it (another workspace, or a token replaced since), and
+nothing Slack answers tells the two apart (a refused bot token can be a
+rotated or revoked one). So that answer changes nothing by itself: the delete
+says Slack couldn't find the app and asks the owner the same question.
+A token Slack will never take again (`invalid_auth`, `not_authed`,
+`account_inactive`, `token_revoked`, `app_deleted`), as after its app was
+deleted, stops the job's reconnecting: the status says so and the job waits as
+for a missing key.
+While a run holds the Slack connection, it checks the window's Slack setup
+every 20 seconds (the recorded sign-ins and who signed the newest in, the
+remembered app, `keys-allowed.json`). When that changes (a new app, a sign-in,
+a deletion, a newly allowed token), the run ends and the next one connects with
+the new setup instead of the old connection holding on.
+When the bot key is an Add to Slack sign-in and the vault names who signed it
+in (`signed_in_by`), the bot greets that person once in a direct message,
+once per workspace, bot and person. A pasted bot token greets no one.
 
 **Add to Slack** (from 0.26.0, on a Möbius whose key vault answers
 `GET /api/keys/oauth2/redirect` with an HTTPS address) replaces the pasted bot
@@ -486,12 +674,14 @@ with the vault's `state` and return address; Möbius finishes the sign-in, which
 also installs the app. Only the app-level token is still pasted. The bridge
 job picks its bot key once per run, for the same Slack app as
 `slack-app-token` (named in the socket address `apps.connections.open`
-answers): that app's recorded sign-in, even when signed out (so the owner is
+answers, or else read from the socket's hello as above): that app's recorded sign-in, even when signed out (so the owner is
 told to sign in again), otherwise `slack-bot-token`. So a replacement takes
 over only once its own app-level token is in, and existing setups are
 unchanged. Before the app-level token is in, the newest signed-in sign-in is
 used. A borrow the vault refuses with `not_signed_in` or `reauth_required`
-shows as waiting for keys, and Home and Settings offer Add to Slack. On an
+shows as waiting for keys, and Settings offers Add to Slack. While the bridge
+waits for keys, that status shows at the top of Settings, above the tokens, and
+Home leads with Create new app. On an
 older Möbius, Create new app works as before.
 
 On a Möbius without an HTTPS address (the redirect answers `null`), the app is

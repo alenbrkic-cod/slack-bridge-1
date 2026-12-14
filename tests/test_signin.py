@@ -202,10 +202,22 @@ def test_a_previous_sign_in_needs_a_usable_newest_one(monkeypatch):
   ("wss://wss-primary.slack.com/link/?ticket=12348&app_id=A0123ABC", "A0123ABC"),
   ("wss://wss-primary.slack.com/link/?ticket=12348", ""),
   ("wss://x/?app_id=../evil", ""),
+  # What Slack really sends: a hashed app_id, not the app's id.
+  ("wss://wss-primary.slack.com/link/?ticket=1&app_id=4d1c0f2e9b7a6c5d4e3f2a1b0c9d8e7f", ""),
   (None, ""),
 ])
 def test_the_socket_address_names_the_app_level_tokens_app(url, app):
   assert bridge.socket_app({"url": url}) == app
+
+
+@pytest.mark.parametrize("hello, app", [
+  ({"type": "hello", "connection_info": {"app_id": "A0123ABC"}}, "A0123ABC"),
+  ({"type": "hello"}, ""),
+  ({"type": "hello", "connection_info": "A0123ABC"}, ""),
+  ({"type": "hello", "connection_info": {"app_id": "../evil"}}, ""),
+])
+def test_the_hello_names_the_sockets_slack_app(hello, app):
+  assert bridge.hello_app(hello) == app
 
 
 class Choosing(FakeApi):
@@ -241,6 +253,48 @@ def test_a_run_chooses_the_bot_key_for_the_app_level_tokens_app(tmp_path):
   assert api.asked == ["AOLD"]
 
 
+class Matching(Choosing):
+  def resolve_bot_key(self, slack_app=""):
+    self.signin_other_app = bool(slack_app) and slack_app not in self.keys
+    return super().resolve_bot_key(slack_app)
+
+
+def test_a_remembered_app_without_a_sign_in_is_corrected_from_the_sockets_hello(tmp_path, monkeypatch):
+  # The remembered app was deleted; the new app is signed in and its
+  # app-level token is in, but the socket address hides its id (hashed).
+  api = Matching({"ANEW": NEW})
+  # A sign-in setup has no pasted bot token; NEW is denied too, to stop at the key check.
+  api.denied = {bridge.BOT_KEY, NEW}
+  api.ws_url = "wss://x/link/?ticket=1&app_id=1a2b3c"
+  peeked = []
+
+  async def hello(url):
+    peeked.append(url)
+    return "ANEW"
+  monkeypatch.setattr(bridge, "peek_hello_app", hello)
+  state = bridge.State(tmp_path / "s.json")
+  state.data["slack_app"] = "AGONE"
+  asyncio.run(bridge.run(api, state, ""))
+  assert peeked == [api.ws_url]
+  assert api.asked[:2] == ["AGONE", "ANEW"] and api.bot_key == NEW
+  assert state.data["slack_app"] == "ANEW"
+  assert "another Slack app" not in json.dumps(state.data.get("last_status") or {})
+
+
+def test_a_remembered_app_with_a_sign_in_opens_no_extra_socket(tmp_path, monkeypatch):
+  api = Matching({"ANEW": NEW})
+  api.ws_url = "wss://x/link/?ticket=1&app_id=1a2b3c"
+
+  async def hello(url):
+    raise AssertionError("peeked")
+  monkeypatch.setattr(bridge, "peek_hello_app", hello)
+  state = bridge.State(tmp_path / "s.json")
+  state.data["slack_app"] = "ANEW"
+  api.denied = {NEW}                  # stop at the key check
+  asyncio.run(bridge.run(api, state, ""))
+  assert api.asked == ["ANEW"]
+
+
 def test_a_sign_in_for_another_app_than_the_app_level_token_says_so(tmp_path):
   api = FakeApi()
   api.denied = {bridge.BOT_KEY}       # a sign-in setup has no pasted bot token
@@ -264,3 +318,159 @@ def test_signing_in_again_skips_the_wait(tmp_path):
   api.denied = {bridge.APP_KEY}
   assert asyncio.run(bridge.run(api, bridge.State(tmp_path / "s.json"), "")) == 0
   assert api.vault_attempts > attempts
+
+
+def test_keys_allowed_in_the_window_after_a_failed_check_skip_the_wait(tmp_path):
+  api = FakeApi()
+  api.denied = {bridge.APP_KEY}       # the app-level token isn't allowed yet
+  state = bridge.State(tmp_path / "s.json")
+  assert asyncio.run(bridge.run(api, state, "")) == 0
+  attempts = api.vault_attempts
+  failed_at = state.data["key_retry_at"] - bridge.KEY_RETRY_SECONDS
+  api.keys_allowed = failed_at - 5    # a note from before the failed check: still waits
+  asyncio.run(bridge.run(api, state, ""))
+  assert api.vault_attempts == attempts
+  api.keys_allowed = failed_at + 5    # allowed since: checks again now
+  asyncio.run(bridge.run(api, state, ""))
+  assert api.vault_attempts > attempts
+
+
+@pytest.mark.parametrize("reply, at", [
+  (answer(200, {"at": 1796903400000}), 1796903400.0),
+  (answer(200, {"at": "soon"}), 0.0),
+  (answer(200, {"at": True}), 0.0),
+  (answer(404, {"detail": "Not found"}), 0.0),
+  ((200, {}, b"not json"), 0.0),
+])
+def test_the_windows_keys_allowed_note_is_read_in_seconds(monkeypatch, reply, at):
+  api, _ = mobius(monkeypatch, {f"/api/storage/apps/7/{bridge.KEYS_ALLOWED_FILE}": reply})
+  assert api.keys_allowed_at() == at
+
+
+# Greeting whoever added the app ----------------------------------------------
+
+def test_the_chosen_sign_in_names_who_added_the_app(monkeypatch):
+  api, _ = mobius(monkeypatch, {
+    RECORD: answer(200, {"key": KEPT, "appId": "A1"}),
+    STATUS: answer(200, {"signed_in": True, "client_id": "1.2", "signed_in_by": "U0INSTALL"}),
+  })
+  assert api.resolve_bot_key() == KEPT and api.installer == "U0INSTALL"
+
+
+@pytest.mark.parametrize("status", [
+  {"signed_in": True, "client_id": "1.2"},                                 # a Möbius before signed_in_by
+  {"signed_in": True, "client_id": "1.2", "signed_in_by": "<!channel>"},  # not a Slack user id
+  {"signed_in": False, "client_id": "1.2", "signed_in_by": "U0INSTALL"},  # not signed in: pasted token
+])
+def test_no_one_is_named_without_a_signed_in_slack_user(monkeypatch, status):
+  api, _ = mobius(monkeypatch, {RECORD: answer(200, {"key": KEPT, "appId": "A1"}), STATUS: answer(200, status)})
+  api.resolve_bot_key()
+  assert api.installer == ""
+
+
+def test_whoever_added_the_app_is_greeted_once_by_name(tmp_path):
+  from test_bridge import make
+  api, b = make(tmp_path)
+  api.installer = "UANA"
+  api.users["UBOT"] = {"id": "UBOT", "profile": {"display_name": "Mo"}}
+  asyncio.run(b.whoami())
+  asyncio.run(b.greet_installer())
+  asyncio.run(b.greet_installer())   # a reconnect, or the next run
+  posts = [p for m, p in api.calls if m == "chat.postMessage"]
+  assert posts == [{"channel": "UANA", "text": bridge.core.welcome_text("Mo")}]
+  assert posts[0]["text"].startswith("Hi, I'm Mo, your team's AI employee.")
+  assert "@mention me in a thread" in posts[0]["text"]
+  again = bridge.Bridge(api, bridge.State(b.state.path))
+  asyncio.run(again.whoami())
+  asyncio.run(again.greet_installer())
+  assert len([m for m, _ in api.calls if m == "chat.postMessage"]) == 1
+
+
+def test_a_pasted_bot_token_greets_no_one(tmp_path):
+  from test_bridge import make
+  api, b = make(tmp_path)
+  asyncio.run(b.whoami())
+  asyncio.run(b.greet_installer())
+  assert not [m for m, _ in api.calls if m == "chat.postMessage"]
+
+
+# A setup change during a run ---------------------------------------------------
+
+def test_the_setup_marks_follow_a_new_sign_in_its_app_and_newly_allowed_keys(monkeypatch):
+  answers = {
+    RECORD: answer(200, {"key": KEPT, "appId": "A1", "at": 1}),
+    STATUS: answer(200, {"signed_in": False, "client_id": "1.2"}),
+    "/api/storage/apps/7/slack-app.json": answer(200, {"appId": "A1", "checkedAt": 5}),
+  }
+  api, _ = mobius(monkeypatch, answers)
+  start = api.setup_marks()
+  answers["/api/storage/apps/7/slack-app.json"] = answer(200, {"appId": "A1", "checkedAt": 9})
+  assert api.setup_marks() == start            # the window re-checking the same app is no change
+  answers[STATUS] = answer(200, {"signed_in": True, "client_id": "1.2", "signed_in_by": "U0ME"})
+  signed = api.setup_marks()
+  assert signed != start                        # added to Slack
+  answers[f"/api/storage/apps/7/{bridge.KEYS_ALLOWED_FILE}"] = answer(200, {"at": 7})
+  assert api.setup_marks() != signed            # a token just allowed
+  answers["/api/storage/apps/7/slack-app.json"] = answer(200, None)
+  assert api.setup_marks() != signed            # the app deleted
+
+
+def test_unreadable_setup_never_reads_as_a_change(monkeypatch):
+  api, _ = mobius(monkeypatch, {RECORD: answer(503, {"detail": "unavailable"})})
+  with pytest.raises(RuntimeError):
+    api.setup_marks()
+
+
+def test_a_setup_change_ends_the_hold_and_an_unchanged_one_keeps_it(tmp_path, monkeypatch):
+  from test_bridge import make
+  monkeypatch.setattr(bridge, "SETUP_POLL_SECONDS", 0.01)
+  api, b = make(tmp_path)
+
+  async def forever(bridge_, deadline, connect=None):
+    await asyncio.sleep(3600)
+
+  monkeypatch.setattr(bridge, "socket_loop", forever)
+
+  async def changes_soon():
+    api.setup = ("start",)
+    task = asyncio.create_task(bridge.hold(b, 0, ("start",)))
+    await asyncio.sleep(0.05)
+    assert not task.done()                     # same setup: still holding
+    api.setup = ("new app signed in",)
+    return await asyncio.wait_for(task, 1)
+
+  assert asyncio.run(changes_soon()) is True
+
+
+def test_the_hold_ends_with_the_run_and_passes_the_sockets_errors_on(tmp_path, monkeypatch):
+  from test_bridge import make
+  api, b = make(tmp_path)
+
+  async def ends(bridge_, deadline, connect=None):
+    return None
+
+  monkeypatch.setattr(bridge, "socket_loop", ends)
+  assert asyncio.run(bridge.hold(b, 0, ("same",))) is False
+
+  async def dies(bridge_, deadline, connect=None):
+    raise bridge.SlackError("apps.connections.open: invalid_auth")
+
+  monkeypatch.setattr(bridge, "socket_loop", dies)
+  with pytest.raises(bridge.SlackError):
+    asyncio.run(bridge.hold(b, 0, ("same",)))
+
+
+def test_with_no_starting_setup_the_first_good_read_becomes_it(tmp_path, monkeypatch):
+  from test_bridge import make
+  monkeypatch.setattr(bridge, "SETUP_POLL_SECONDS", 0.01)
+  api, b = make(tmp_path)
+  reads = iter([RuntimeError("down"), ("a",), ("a",), ("b",)])
+
+  def marks():
+    value = next(reads)
+    if isinstance(value, Exception):
+      raise value
+    return value
+
+  api.setup_marks = marks
+  asyncio.run(asyncio.wait_for(bridge.watch_setup(b, None), 1))   # returns at ("b",)

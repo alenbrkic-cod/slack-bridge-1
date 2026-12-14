@@ -42,10 +42,22 @@ class FakeApi:
   signin_key = ""
   bot_ready = True
   signin_other_app = False
+  installer = ""             # who signed the bot key in (Add to Slack); tests change it
   ws_url = "wss://wss.example/link/?ticket=1&app_id=ABRIDGE"   # what apps.connections.open answers
+  bot_app = "ABRIDGE"        # the app bots.info names for the bot key; tests change it
+
+  keys_allowed = 0.0         # what keys_allowed_at answers; tests change it
 
   def resolve_bot_key(self, slack_app=""):
     return self.bot_key
+
+  def keys_allowed_at(self):
+    return self.keys_allowed
+
+  setup = ("app", "signed in")   # what setup_marks answers; tests change it
+
+  def setup_marks(self):
+    return self.setup
 
   def slack(self, method, params=None, *, key=bridge.BOT_KEY, as_json=False):
     self.vault_attempts += 1
@@ -55,7 +67,9 @@ class FakeApi:
       raise bridge.VaultDenied(key)
     self.calls.append((method, params or {}))
     if method == "auth.test":
-      return {"ok": True, "user_id": BOT, "user": "mobius", "team": "Möbius"}
+      return {"ok": True, "user_id": BOT, "user": "mobius", "team": "Möbius", "bot_id": "BBRIDGE"}
+    if method == "bots.info":
+      return {"ok": True, "bot": {"id": params["bot"], "app_id": self.bot_app}}
     if method == "users.info":
       return {"ok": True, "user": self.users[params["user"]]}
     if method == "conversations.info":
@@ -100,6 +114,9 @@ class FakeApi:
       if self.access == "broken":
         return 503, {}, b'{"detail":"unavailable"}'
       return 200, {}, json.dumps(self.access).encode()
+    # Files nobody saved don't exist, as in Möbius: no audience choice, no reset.
+    if method == "GET" and path.endswith(("/integrations.json", "/team-reset.json")):
+      return 404, {}, b'{"detail":"Not found"}'
     return 200, {}, b"{}"
 
   def pushes(self):
@@ -559,10 +576,11 @@ def test_socket_mode_acks_every_envelope_and_dispatches_events(tmp_path):
 
   api, b = make(tmp_path)
   b.bot_user = BOT
+  b.bot_app = "ABRIDGE"  # whoami's: the bot key's app, which the hello must name
   acks = []
 
   async def slack_side(ws):
-    await ws.send(json.dumps({"type": "hello"}))
+    await ws.send(json.dumps({"type": "hello", "connection_info": {"app_id": "ABRIDGE"}}))
     await ws.send(json.dumps({"type": "events_api", "envelope_id": "e1", "payload": ev(
       type="message", channel_type="im", user="UANA", text="ping", ts="8.0", channel="DANA")}))
     acks.append(json.loads(await ws.recv()))
@@ -580,6 +598,96 @@ def test_socket_mode_acks_every_envelope_and_dispatches_events(tmp_path):
   assert acks[0] == {"envelope_id": "e1"}
   assert any(p == "/api/app-chats/start" for _, p, _ in api.mobius)
   assert any(p.endswith("/status.json") and (body or {}).get("state") == "connected" for _, p, body in api.mobius)
+  # The hello names the Slack app, which the status shows for Delete Slack app.
+  assert b.state.data["slack_app"] == "ABRIDGE"
+  connected = [body for _, p, body in api.mobius if p.endswith("/status.json") and (body or {}).get("state") == "connected"]
+  assert connected[-1]["bot"]["app"] == "ABRIDGE"
+
+
+def test_a_deleted_slack_app_stops_the_reconnecting(tmp_path):
+  # Deleting the Slack app (Settings › Delete Slack app) kills its tokens:
+  # the loop stops instead of retrying until the run ends.
+  api, b = make(tmp_path)
+  opens = []
+
+  def gone(method, params=None, *, key=bridge.BOT_KEY, as_json=False):
+    opens.append(method)
+    raise bridge.SlackError(f"{method}: invalid_auth")
+  api.slack = gone
+
+  async def flow():
+    await bridge.socket_loop(b, time.time() + 5)
+  with pytest.raises(bridge.SlackError):
+    asyncio.run(flow())
+  assert opens == ["apps.connections.open"]
+  assert bridge.dead_token(bridge.SlackError("apps.connections.open: invalid_auth")) == "invalid_auth"
+  assert bridge.dead_token(bridge.SlackError("apps.connections.open: ratelimited")) == ""
+
+
+def test_a_run_whose_app_was_deleted_says_so(tmp_path):
+  api = FakeApi()
+  real = api.slack
+
+  def gone(method, params=None, *, key=bridge.BOT_KEY, as_json=False):
+    if method == "apps.connections.open":
+      raise bridge.SlackError(f"{method}: token_revoked")
+    return real(method, params, key=key, as_json=as_json)
+  api.slack = gone
+  assert asyncio.run(bridge.run(api, bridge.State(tmp_path / "s.json"), "")) == 0
+  [status] = [body for _, p, body in api.mobius if p.endswith("/status.json")]
+  assert status["state"] == "error" and "token_revoked" in status["detail"] and "deleted" in status["detail"]
+
+
+def test_the_window_learns_the_slack_app_it_can_delete(tmp_path):
+  api, b = make(tmp_path)
+  b.state.data["slack_app"] = "ABRIDGE"
+  b.verified_app = "ABRIDGE"
+  bridge.write_status(api, b, state="connected")
+  [(_, _, status)] = api.mobius
+  assert status["bot"]["app"] == "ABRIDGE" and status["bot"]["verified"] is True
+
+
+def test_an_unconfirmed_slack_app_is_never_published_with_the_bot_key(tmp_path):
+  api, b = make(tmp_path)
+  b.state.data["slack_app"] = "ABRIDGE"  # remembered, but this run hasn't matched it to the bot key
+  bridge.write_status(api, b, state="connecting")
+  [(_, _, status)] = api.mobius
+  assert status["bot"]["app"] == "" and status["bot"]["verified"] is False
+
+
+def test_a_bot_key_from_another_app_stops_the_run_before_connecting(tmp_path):
+  api = FakeApi()
+  api.bot_app = "AOTHER"  # the bot key belongs to a different Slack app than the socket
+  state = bridge.State(tmp_path / "s.json")
+  assert asyncio.run(bridge.run(api, state, "")) == 0
+  statuses = [body for _, p, body in api.mobius if p.endswith("/status.json")]
+  assert statuses[-1]["state"] == "error" and "different Slack apps" in statuses[-1]["detail"]
+  assert not any(p == "/api/app-chats/start" for _, p, _ in api.mobius)
+
+
+def test_a_hello_from_another_app_stops_dispatch(tmp_path):
+  from websockets.asyncio.server import serve
+
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+  b.bot_app = "AOTHER"  # the bot key's app; the socket says ABRIDGE
+
+  async def slack_side(ws):
+    await ws.send(json.dumps({"type": "hello", "connection_info": {"app_id": "ABRIDGE"}}))
+    await ws.send(json.dumps({"type": "events_api", "envelope_id": "e1", "payload": ev(
+      type="message", channel_type="im", user="UANA", text="ping", ts="8.0", channel="DANA")}))
+    await asyncio.sleep(0.2)
+
+  async def flow():
+    async with serve(slack_side, "127.0.0.1", 0) as server:
+      api.ws_url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+      try:
+        await bridge.socket_loop(b, time.time() + 0.6)
+      except bridge.AppMismatch:
+        return "stopped"
+
+  assert asyncio.run(flow()) == "stopped"
+  assert not any(p == "/api/app-chats/start" for _, p, _ in api.mobius)
 
 
 def test_the_window_is_told_which_version_is_running(tmp_path):

@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -36,6 +37,10 @@ APP_KEY = "slack-app-token"
 # where previous is the sign-in the bridge answered with when that app was
 # made to replace it. Written only by the window; resolve_bot_key reads it.
 BOT_SIGNIN_FILE = "bot-key.json"
+# {"at": ms}: the window saw every Slack key allowed while this job reported
+# needs_keys. A note newer than the last failed key check ends the wait. Written
+# only by the window; keys_allowed_at reads it.
+KEYS_ALLOWED_FILE = "keys-allowed.json"
 # A borrow with that key answers 409 with one of these until it is signed in (again).
 SIGNIN_NEEDED = {
   "not_signed_in": "Slack Bridge isn't added to Slack yet. Press Add to Slack in Slack Bridge's Settings.",
@@ -53,8 +58,10 @@ GIVE_UP_SECONDS = 12 * 3600
 KEY_RETRY_SECONDS = 10 * 60
 CACHE_SECONDS = 300
 HEARTBEAT_SECONDS = 60
+SETUP_POLL_SECONDS = 20         # how often a run checks the window's Slack setup for a change
 ACCESS_FILE = "access.json"      # {"allowed": [...], "blocked": [...]}, written only by the window
 REQUESTS_FILE = "requests.json"  # people who asked, written only by this job
+TEAM_RESET_FILE = "team-reset.json"  # {"at": ms}: the window deleted a Slack app (reset_team)
 REQUEST_RENOTIFY_SECONDS = 24 * 3600
 WAITING_REACTION = "hourglass_flowing_sand"  # on a message whose sender awaits access
 WAITING_KEEP = 5
@@ -105,6 +112,31 @@ class SlackError(Exception):
   pass
 
 
+# Slack's answers for a token that will never work again, as after its Slack
+# app was deleted: the bridge stops reconnecting and says so.
+DEAD_TOKEN_CODES = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "app_deleted"}
+APP_GONE = ("Slack no longer accepts the bridge's tokens ({code}). If its Slack app was deleted, "
+            "create a new one on Home or add another app's tokens in Settings.")
+
+
+def dead_token(exc: Exception) -> str:
+  """Slack's code when ``exc`` says the token is gone for good, else ''."""
+  if not isinstance(exc, SlackError):
+    return ""
+  code = str(exc).rsplit(": ", 1)[-1].strip()
+  return code if code in DEAD_TOKEN_CODES else ""
+
+
+class AppMismatch(Exception):
+  """The bot key and the app-level token belong to different Slack apps (or
+  the bot key's app couldn't be told): the run neither publishes the pair as
+  one app nor dispatches anything with it."""
+
+
+APP_MISMATCH = ("Slack Bridge's bot token and its app-level token (slack-app-token) are from different Slack "
+                "apps. Replace one in Settings so both are from the same app.")
+
+
 class ScheduleProblem(Exception):
   """Why a scheduled post wasn't made, in words for the owner."""
 
@@ -113,8 +145,37 @@ class LimitUnavailable(Exception):
   """This Möbius did not confirm a Limited chat's confinement, so no turn was sent."""
 
 
+class AudienceChanged(Exception):
+  """The person's access or the integrations they may use changed while a
+  Slack message waited under its thread's lock: on_event decides again and
+  chooses its chat under the new decision."""
+
+
+AUDIENCE_TRIES = 3  # choices that keep changing past this stop the message
+RESETTING = "Slack Bridge is resetting its Team list after its Slack app was deleted"
+
+
+@dataclass
+class Policy:
+  """One current decision about a sender: their access (the Team page), the
+  integrations kept from them at Full, and why nothing may be sent at all
+  (problem: "reset" while a deleted app's reset is under way, "audience" when
+  who may use integrations can't be read)."""
+  access: "core.Access"
+  decisions: dict | None
+  withheld: tuple = ()
+  problem: str = ""
+
+
+class IntegrationsLimitUnavailable(Exception):
+  """This Möbius can't keep some integrations from a Full chat, so no turn was sent."""
+
+
 LIMIT_UNAVAILABLE = ("Your access to this bot is Limited, and this Möbius can't enforce that "
                      "yet, so I didn't start. Ask the owner to update Möbius.")
+INTEGRATIONS_LIMIT_UNAVAILABLE = (
+  "The owner chose who can use some of this bot's integrations, and this Möbius can't keep "
+  "them to those people yet, so I didn't start. Ask the owner to update Möbius.")
 
 
 class _Done(Exception):
@@ -155,6 +216,8 @@ class Mobius:
     self.signin_key = ""    # the Add to Slack sign-in the window recorded, signed in or not
     self.bot_ready = True   # False: the chosen sign-in isn't signed in (the vault will say so)
     self.signin_other_app = False  # sign-ins are recorded, all for other apps than slack-app-token's
+    self.installer = ""     # who signed the chosen key in with Add to Slack (Slack user id), "" unknown
+    self._signed_in_by: dict[str, str] = {}  # key -> who signed it in, as the vault last said
 
   def _recorded_signins(self) -> list[dict]:
     """The window's sign-ins, newest first: [{"key", "app"}], app "" when unknown."""
@@ -173,12 +236,64 @@ class Mobius:
         break  # a previous sign-in counts only beside a usable newest one
     return found
 
-  def _signed_in(self, name: str) -> bool:
+  def keys_allowed_at(self) -> float:
+    """When the window last saw every Slack key allowed, in seconds; 0 when unknown."""
     try:
-      status, _, payload = self.request("GET", f"/api/keys/{name}/oauth2")
-      return status == 200 and json.loads(payload).get("signed_in") is True
+      status, _, payload = self.request("GET", f"/api/storage/apps/{self.app_id}/{KEYS_ALLOWED_FILE}")
+      at = json.loads(payload).get("at") if status == 200 else None
+    except Exception:  # noqa: BLE001 - no note: keep waiting
+      return 0.0
+    return at / 1000 if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
+
+  def _stored(self, name: str):
+    """One of the window's storage files: its value, None when never saved.
+    Raises when storage can't say, so a hiccup never reads as a change."""
+    status, _, payload = self.request("GET", f"/api/storage/apps/{self.app_id}/{name}")
+    if status == 404:
+      return None
+    if status != 200:
+      raise RuntimeError(f"reading {name}: {status}")
+    return json.loads(payload)
+
+  def setup_marks(self) -> tuple:
+    """What the window's Slack setup says now, to compare during a run: the
+    recorded Add to Slack sign-ins and whether the newest is signed in and by
+    whom, the Slack app the window remembers, and when it last saw every key
+    allowed. A new app, a sign-in, a deletion or a newly allowed token each
+    change it. Raises when any of it can't be read."""
+    record = self._stored(BOT_SIGNIN_FILE)
+    entries = [record, record.get("previous") if isinstance(record, dict) else None]
+    signins = tuple((e.get("key"), e.get("appId"), e.get("at")) if isinstance(e, dict) else None for e in entries)
+    newest = record.get("key") if isinstance(record, dict) else None
+    signed = None
+    if isinstance(newest, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", newest):
+      state, who = self._signin_status(newest)
+      signed = (state, who)
+    remembered = self._stored("slack-app.json")
+    allowed = self._stored(KEYS_ALLOWED_FILE)
+    return (signins, signed,
+            remembered.get("appId") if isinstance(remembered, dict) else None,
+            allowed.get("at") if isinstance(allowed, dict) else None)
+
+  def _signin_status(self, name: str) -> tuple[bool, str]:
+    """Whether sign-in key ``name`` is signed in, and who signed it in
+    (Slack's installing user; "" when unknown, as from a Möbius before
+    signed_in_by). Raises when the vault can't say."""
+    status, _, payload = self.request("GET", f"/api/keys/{name}/oauth2")
+    body = json.loads(payload) if status == 200 else {}
+    if status not in (200, 404):
+      raise RuntimeError(f"reading sign-in {name}: {status}")
+    who = body.get("signed_in_by")
+    return body.get("signed_in") is True, who if isinstance(who, str) and re.fullmatch(r"[UW][A-Z0-9]{2,30}", who) else ""
+
+  def _signed_in(self, name: str) -> bool:
+    """Whether sign-in key ``name`` is signed in; also notes who signed it in."""
+    try:
+      signed, who = self._signin_status(name)
     except Exception:  # noqa: BLE001 - unknown: not signed in
       return False
+    self._signed_in_by[name] = who
+    return signed
 
   def resolve_bot_key(self, slack_app: str = "") -> str:
     """Choose the key the bot's Slack calls borrow, once per run.
@@ -193,6 +308,13 @@ class Mobius:
     A Möbius without sign-ins, a missing record or any failed read keeps
     slack-bot-token, so setups made by pasting tokens work exactly as before."""
     self.bot_key, self.signin_key, self.bot_ready, self.signin_other_app = BOT_KEY, "", True, False
+    self._signed_in_by = {}
+    try:
+      return self._choose_bot_key(slack_app)
+    finally:
+      self.installer = self._signed_in_by.get(self.bot_key, "") if self.bot_ready else ""
+
+  def _choose_bot_key(self, slack_app: str) -> str:
     recorded = self._recorded_signins()
     if not recorded:
       return self.bot_key
@@ -555,6 +677,8 @@ class Bridge:
     self.bot_name = ""
     self.team_name = ""
     self.team_id = ""
+    self.bot_app = ""       # the Slack app the bot key belongs to (whoami, from bots.info)
+    self.verified_app = ""  # set once the socket's app is shown to be bot_app: only then events go on
     self.status = {"state": "starting"}
     self.locks: dict[str, asyncio.Lock] = {}
     self.watchers: dict[str, asyncio.Task] = {}
@@ -586,6 +710,41 @@ class Bridge:
     self.bot_name = info.get("user", "")
     self.team_name = info.get("team", "")
     self.team_id = info.get("team_id", "")
+    # Which Slack app the bot key belongs to, to compare with the socket's:
+    # auth.test proves the key works, not whose app it is.
+    bot = (await self.slack("bots.info", {"bot": info.get("bot_id", "")})).get("bot") or {}
+    self.bot_app = str(bot.get("app_id") or "")
+
+  async def greet_installer(self) -> None:
+    """Say hello, in a direct message, to whoever added this Slack app to
+    the workspace with Add to Slack: once per person, workspace and bot, so
+    a reconnect or a renewed sign-in never greets twice, and a new app made
+    with Create new app greets again. A pasted bot token names no one, so
+    nobody is greeted then. A failed post is tried again next run unless
+    Slack refused it outright."""
+    who = self.api.installer
+    if not who or not self.bot_user:
+      return
+    mark = f"{self.team_id}/{self.bot_user}/{who}"
+    greeted = self.state.data.setdefault("greeted", [])
+    if mark in greeted:
+      return
+    try:
+      me = (await self.user(self.bot_user)).get("profile") or {}
+    except Exception:  # noqa: BLE001 - the bot's username will do
+      me = {}
+    name = me.get("display_name") or me.get("real_name") or self.bot_name
+    try:
+      await self.slack("chat.postMessage", {"channel": who, "text": core.welcome_text(name)}, as_json=True)
+      outcome = "greeted installer"
+    except SlackError as exc:
+      outcome = "greeting failed"
+      self.state.log(user=who, where=who, outcome=outcome, detail=str(exc)[:200])
+    else:
+      self.state.log(user=who, where=who, outcome=outcome)
+    greeted.append(mark)
+    del greeted[:-20]
+    self.state.save()
 
   async def user(self, uid: str) -> dict:
     hit = self._users.get(uid)
@@ -639,6 +798,24 @@ class Bridge:
       except ValueError:
         return None
       return data if isinstance(data, dict) else None
+    return await asyncio.to_thread(read)
+
+  async def integration_audiences(self):
+    """Who may use each integration, read fresh for every Full message so a
+    change takes effect at once: the saved file as parsed (core.audience_rule
+    judges its shape), core.NEVER_SAVED when there is none, None when it can't
+    be read: then no Full chat starts, so nothing kept is handed out."""
+    def read():
+      status, _, payload = self.api.request(
+        "GET", f"/api/storage/apps/{self.api.app_id}/{core.INTEGRATIONS_FILE}")
+      if status == 404:
+        return core.NEVER_SAVED
+      if status != 200:
+        return None
+      try:
+        return json.loads(payload)
+      except ValueError:
+        return None
     return await asyncio.to_thread(read)
 
   async def record_request(self, user: dict, where: str, msg: core.Incoming) -> None:
@@ -765,6 +942,7 @@ class Bridge:
   async def post(self, channel: str, thread_ts: str, markdown: str, replace_ts: str = "") -> None:
     """Post an answer into the thread. With ``replace_ts`` its first message
     takes the place of that one (the answer's in-progress message)."""
+    markdown = core.absolute_links(markdown, self.origin)
     for part in core.split_markdown(markdown) or ["(empty reply)"]:
       messages = core.message_blocks(part)
       if not any(b["type"] == "table" for blocks, _ in messages for b in blocks):
@@ -817,7 +995,7 @@ class Bridge:
     if live.get("off"):
       return
     text = core.live_text(chat, int(thread.get("since") or 0), set(thread.get("posted") or []))
-    shown = core.stream_preview(text)
+    shown = core.absolute_links(core.stream_preview(text), self.origin)
     if not shown or shown == live.get("text"):
       return
     if live.get("ts") and time.time() - float(live.get("at") or 0) < STREAM_EVERY_SECONDS:
@@ -967,6 +1145,8 @@ class Bridge:
     never run in a chat the limit does not hold for. Such a Möbius is
     remembered for a few hours, so confined requests are refused without
     leaving an empty chat behind each time."""
+    if wanted and "scope" not in wanted:
+      return await self.create_chat_with_some_integrations(body, wanted)
     if wanted:
       if time.time() - float(self.state.data.get("confine_unavailable_at") or 0) < CONFINE_RETRY_SECONDS:
         raise LimitUnavailable()
@@ -985,6 +1165,28 @@ class Bridge:
       raise LimitUnavailable()
     if wanted:
       self.state.data.pop("confine_unavailable_at", None)
+    return created["id"]
+
+  async def create_chat_with_some_integrations(self, body: dict, wanted: dict) -> str:
+    """Create a Full chat that may use only the integrations ``wanted``
+    names. Like confinement, Möbius must echo it back before any turn goes
+    to the chat; a Möbius that refuses it or doesn't echo it can't keep the
+    others from the person, so nothing is started."""
+    try:
+      created = await asyncio.to_thread(self.api.json, "POST", "/api/app-chats", {
+        **{k: v for k, v in body.items() if k not in ("content", "cid")}, "agent_access": wanted})
+    except RuntimeError as exc:
+      if "-> 422" in str(exc):
+        raise IntegrationsLimitUnavailable() from exc
+      raise
+    if created.get("agent_access") != wanted:
+      if created.get("id"):  # never used: keep it out of the owner's chat list
+        try:
+          await asyncio.to_thread(self.api.json, "PATCH", f"/api/app-chats/{created['id']}",
+                                  {"owner_visible": False})
+        except Exception:  # noqa: BLE001 - tidying only
+          pass
+      raise IntegrationsLimitUnavailable()
     return created["id"]
 
   async def start_chat(self, body: dict, level: str, access: dict | None = None) -> dict:
@@ -1060,20 +1262,19 @@ class Bridge:
       return
     if self.state.seen(f"{msg.channel}:{msg.ts}"):
       return  # Slack retried, or delivered the same message twice
-    known = (any(core.thread_key(msg.scope, level) in self.state.threads
-                 for level in (*core.LEVELS, core.OLD_ASK)) or msg.scope in self.state.data["offered"])
+    known = core.thread_is_known(self.state.threads, msg.scope) or msg.scope in self.state.data["offered"]
     if not core.wants_turn(msg, known):
       if not msg.is_dm and msg.thread_ts != msg.ts and msg.channel in self.watched():
         await self.collect(msg)  # a thread reply: history reading only sees top-level messages
       return
     user = await self.user(msg.user)
-    decisions = await self.access()
-    if decisions is None:
-      access = core.Access(False, CHECK_FAILED)
-    else:
-      asked = (self.state.data.get("requests") or {}).get(msg.user) or {}
-      pending = bool(asked) and not asked.get("resolved")
-      access = core.decide_access(user, decisions, requested=pending, team=self.team_id)
+    policy = await self.policy(msg, user)
+    access, decisions = policy.access, policy.decisions
+    if policy.problem == "reset":
+      self.state.log(user=msg.user, name=core.display_name(user), where=await self.where(msg),
+                     outcome="refused", detail=RESETTING)
+      self.state.save()
+      return
     if access.member:
       await self.record_member(user, await self.where(msg))
     if not access.allowed:
@@ -1086,14 +1287,75 @@ class Bridge:
       if access.reason == CHECK_FAILED:  # a fault, not a decision: say so
         await self.post(msg.channel, msg.thread_ts, CHECK_FAILED)
       return
-    key = core.known_thread_key(self.state.threads, msg.scope, access.level)
-    lock = self.locks.setdefault(key, asyncio.Lock())
-    async with lock:
-      await self.forward(msg, user, access.level, decisions)
+    # The chat (and so its level and integrations) is chosen from one current
+    # decision; forward makes that decision again just before it sends, and a
+    # change while it waited decides again here.
+    for _ in range(AUDIENCE_TRIES):
+      refused = ("" if policy.access.allowed and not policy.problem
+                 else RESETTING if policy.problem == "reset"
+                 else "couldn't read who may use integrations" if policy.problem == "audience"
+                 else policy.access.reason or "no longer allowed")
+      if refused:  # a fault or a change, not a new decision: never hand out what may be kept
+        self.state.log(user=msg.user, name=core.display_name(user), where=await self.where(msg),
+                       outcome="refused", detail=refused)
+        self.state.save()
+        if policy.problem != "reset" and (policy.problem or policy.access.reason == CHECK_FAILED):
+          await self.post(msg.channel, msg.thread_ts, CHECK_FAILED)
+        return
+      key = core.known_thread_key(self.state.threads, msg.scope, policy.access.level, policy.withheld)
+      lock = self.locks.setdefault(key, asyncio.Lock())
+      try:
+        async with lock:
+          await self.forward(msg, user, policy.access.level, policy.decisions, policy.withheld)
+        return
+      except AudienceChanged:
+        policy = await self.policy(msg, user)
+    self.state.log(user=msg.user, name=core.display_name(user), where=await self.where(msg),
+                   outcome="refused", detail="access or who may use integrations kept changing")
+    self.state.save()
+    await self.post(msg.channel, msg.thread_ts, CHECK_FAILED)
+
+  async def policy(self, msg: core.Incoming, user: dict) -> Policy:
+    """The current decision for this sender, read fresh: a deleted Slack
+    app's reset under way first (nothing is sent until it is done, so a
+    half-cleared Team list or audience never decides), then the Team page's
+    access, then at Full who may use each integration."""
+    if await self.reset_pending():
+      return Policy(core.Access(False, CHECK_FAILED), None, problem="reset")
+    decisions = await self.access()
+    if decisions is None:
+      return Policy(core.Access(False, CHECK_FAILED), None)
+    asked = (self.state.data.get("requests") or {}).get(msg.user) or {}
+    pending = bool(asked) and not asked.get("resolved")
+    access = core.decide_access(user, decisions, requested=pending, team=self.team_id)
+    if not access.allowed or access.level != core.FULL:
+      return Policy(access, decisions)
+    audiences = await self.integration_audiences()
+    if audiences is None:
+      return Policy(access, decisions, problem="audience")
+    return Policy(access, decisions, core.withheld_integrations(audiences, msg.user))
+
+  async def reset_pending(self) -> bool:
+    """Whether TEAM_RESET_FILE names a reset the job hasn't finished (no
+    done_at). The window writes it before clearing the Team list or the
+    audiences, so dispatch is closed through the whole change. Unreadable
+    counts as pending."""
+    def read() -> bool:
+      status, _, payload = self.api.request("GET", f"/api/storage/apps/{self.api.app_id}/{TEAM_RESET_FILE}")
+      if status == 404:
+        return False
+      if status != 200:
+        return True
+      try:
+        reset = json.loads(payload)
+      except ValueError:
+        return True
+      return isinstance(reset, dict) and bool(reset.get("at")) and not reset.get("done_at")
+    return await asyncio.to_thread(read)
 
   async def forward(self, msg: core.Incoming, user: dict, level: str,
-                    decisions: dict | None = None) -> None:
-    key = core.known_thread_key(self.state.threads, msg.scope, level)
+                    decisions: dict | None = None, withheld=()) -> None:
+    key = core.known_thread_key(self.state.threads, msg.scope, level, withheld)
     names = {}
     for uid in {m for m in core._MENTION.findall(msg.text) if m != self.bot_user}:
       try:
@@ -1118,8 +1380,17 @@ class Bridge:
       return (content + core.file_note(problems)
               + (f"\n\n{background}" if background else ""))
 
+    async def still_chosen() -> None:
+      # Lookups and attachments may have taken a while: a turn goes only
+      # under the access and integrations its person has at the moment it is sent.
+      now = await self.policy(msg, user)
+      if (now.problem or not now.access.allowed or now.access.level != level
+          or now.withheld != tuple(withheld)):
+        raise AudienceChanged()
+
     async def send(chat_id: str) -> None:
       attachments, failed = await self.attach(chat_id, chosen, msg, where)
+      await still_chosen()
       payload = {"content": compose(skipped + failed), "cid": cid}
       if attachments:
         payload["attachments"] = attachments
@@ -1139,9 +1410,10 @@ class Bridge:
             notes=[] if msg.is_dm else core.notes_for(self.notes(msg.channel), level),
             shared=core.shared_skills_for(await self.shared_skills(), level),
             personal=core.personal_for(self.personal(msg.user), level, msg.is_dm),
-            slug=self.api.slug),
+            slug=self.api.slug, withheld=withheld),
           "owner_visible": await self.shown_in_chat_list("slack"),
         }
+        await still_chosen()
         if chosen:
           # Files need the chat to exist first, so it is created empty and
           # its first turn sent as an ordinary message carrying them. The
@@ -1149,9 +1421,10 @@ class Bridge:
           # it also settles confinement, so nothing is downloaded for a
           # turn that can't run.
           chat_id = await self.create_chat(
-            body, core.start_access(level, self.api.slug).get("agent_access"))
+            body, core.start_access(level, self.api.slug, withheld).get("agent_access"))
         else:
-          started = await self.start_chat({**body, "content": compose(skipped), "cid": cid}, level)
+          started = await self.start_chat({**body, "content": compose(skipped), "cid": cid}, level,
+                                          core.start_access(level, self.api.slug, withheld).get("agent_access"))
           chat_id = started.get("chat_id")
           if not chat_id:
             raise RuntimeError(f"no chat started: {started}")
@@ -1159,21 +1432,27 @@ class Bridge:
         # they can be saved to or dropped from; "people" is everyone who has
         # written to this chat, which decides whether that's still safe.
         thread = {"chat_id": chat_id, "channel": msg.channel, "dm": msg.is_dm,
-                  "thread_ts": msg.thread_ts, "posted": [], "level": level,
+                  "thread_ts": msg.thread_ts, "posted": [], "level": level, "withheld": list(withheld),
                   "starter": {"id": msg.user, "name": core.display_name(user)}, "people": [msg.user]}
         self.state.threads[key] = thread
         if chosen:
           await send(chat_id)
       else:
         await send(thread["chat_id"])
+    except AudienceChanged:
+      await self.react(False, msg.channel, msg.ts)
+      raise
     except Exception as exc:  # noqa: BLE001 - tell the sender, keep running
       await self.react(False, msg.channel, msg.ts)
       unenforced = isinstance(exc, LimitUnavailable)
+      kept = isinstance(exc, IntegrationsLimitUnavailable)
       self.state.log(user=msg.user, where=where, outcome="failed",
                      detail="limited access not enforced by this Möbius" if unenforced
+                     else "integration choices not enforced by this Möbius" if kept
                      else str(exc)[:200])
       self.state.save()
       await self.post(msg.channel, msg.thread_ts, LIMIT_UNAVAILABLE if unenforced else
+                      INTEGRATIONS_LIMIT_UNAVAILABLE if kept else
                       "Möbius couldn't take this request right now. Please try again shortly.")
       return
     thread.setdefault("pending", []).append({"ts": msg.ts})
@@ -3340,7 +3619,11 @@ def write_status(api: Mobius, bridge: Bridge | None, **status) -> None:
   status["version"] = VERSION
   if bridge is not None:
     # key: what the bot answers with, so the window never replaces that sign-in (CreateApp.jsx).
-    status.setdefault("bot", {"name": bridge.bot_name, "team": bridge.team_name, "key": api.bot_key})
+    # app: the Slack app's id, which Settings offers to delete.
+    # app: only once the socket's app is shown to be the bot key's, so the
+    # window never takes the key and an unconfirmed app for one pair.
+    status.setdefault("bot", {"name": bridge.bot_name, "team": bridge.team_name, "key": api.bot_key,
+                              "app": bridge.verified_app, "verified": bool(bridge.verified_app)})
     status["threads"] = len(bridge.state.threads)
     if bridge.state.data.get("confine_unavailable_at"):
       status["confinement"] = "unavailable"
@@ -3373,22 +3656,75 @@ async def socket_loop(bridge: Bridge, deadline: float, connect=None) -> None:
             await ws.send(json.dumps({"envelope_id": envelope["envelope_id"]}))
           kind = envelope.get("type")
           if kind == "hello":
+            app = hello_app(envelope)
+            if app and app != bridge.state.data.get("slack_app"):
+              bridge.state.data["slack_app"] = app
+              bridge.state.save()
+            if app and app != bridge.bot_app:
+              bridge.verified_app = ""
+              raise AppMismatch(APP_MISMATCH)
+            if app:
+              bridge.verified_app = app
             bridge.status = {"state": "connected", "since": int(time.time())}
             await asyncio.to_thread(write_status, bridge.api, bridge, **bridge.status)
           elif kind == "disconnect":
             break
+          elif kind in ("events_api", "interactive") and not bridge.verified_app:
+            bridge.state.log(outcome="refused", detail="the Slack app this socket belongs to isn't confirmed yet")
           elif kind in ("events_api", "interactive"):
             handler = bridge.on_event if kind == "events_api" else bridge.on_click
             task = asyncio.create_task(guard(bridge, envelope.get("payload") or {}, handler))
             bridge.inflight.add(task)
             task.add_done_callback(bridge.inflight.discard)
-    except VaultDenied:
+    except (VaultDenied, AppMismatch):
       raise
+    except SlackError as exc:
+      if dead_token(exc):  # its Slack app was deleted, say: reconnecting can't help
+        raise
+      bridge.status = {"state": "reconnecting", "detail": str(exc)[:200]}
+      write_status(bridge.api, bridge, **bridge.status)
+      await asyncio.sleep(min(backoff, 60))
+      backoff *= 2
     except Exception as exc:  # noqa: BLE001 - reconnect after any socket failure
       bridge.status = {"state": "reconnecting", "detail": str(exc)[:200]}
       write_status(bridge.api, bridge, **bridge.status)
       await asyncio.sleep(min(backoff, 60))
       backoff *= 2
+
+
+async def watch_setup(bridge: Bridge, start) -> None:
+  """Return once the window's Slack setup changes from ``start`` (see
+  Mobius.setup_marks): a new app added to Slack, signed in, deleted, or a
+  token newly allowed. The run then ends and the next one, a minute later,
+  connects with the new setup and greets whoever added it, instead of the
+  old connection holding on until the run's end. A read that fails is
+  skipped; with no ``start`` the first good read becomes it."""
+  while True:
+    await asyncio.sleep(SETUP_POLL_SECONDS)
+    try:
+      now = await asyncio.to_thread(bridge.api.setup_marks)
+    except Exception:  # noqa: BLE001 - can't tell: look again next round
+      continue
+    if start is None:
+      start = now
+    elif now != start:
+      return
+
+
+async def hold(bridge: Bridge, deadline: float, setup, connect=None) -> bool:
+  """Hold the Socket Mode connection until the run's deadline, or until the
+  window's Slack setup changes (True then). The socket's own errors raise."""
+  socket = asyncio.create_task(socket_loop(bridge, deadline, connect))
+  changed = asyncio.create_task(watch_setup(bridge, setup))
+  try:
+    await asyncio.wait({socket, changed}, return_when=asyncio.FIRST_COMPLETED)
+  finally:
+    for task in (socket, changed):
+      task.cancel()
+    await asyncio.gather(socket, changed, return_exceptions=True)
+  if not socket.cancelled() and socket.exception():
+    raise socket.exception()
+  return changed.done() and not changed.cancelled()
 
 
 async def heartbeat(bridge: Bridge) -> None:
@@ -3479,6 +3815,9 @@ async def guard(bridge: Bridge, payload: dict, handler=None) -> None:
     bridge.state.save()
 
 
+SLACK_APP_ID = re.compile(r"A[A-Z0-9]{1,31}")
+
+
 def socket_app(opened: dict) -> str:
   """The Slack app whose app-level token opened this socket: Slack names it
   in the address apps.connections.open answers (``...&app_id=A0123``)."""
@@ -3486,11 +3825,40 @@ def socket_app(opened: dict) -> str:
     found = urllib.parse.parse_qs(urllib.parse.urlsplit(str(opened.get("url") or "")).query).get("app_id")
   except ValueError:
     return ""
-  return found[0] if found and re.fullmatch(r"[A-Z0-9]{1,32}", found[0]) else ""
+  return found[0] if found and SLACK_APP_ID.fullmatch(found[0]) else ""
+
+
+def hello_app(hello: dict) -> str:
+  """The Slack app this socket belongs to, as its hello names it
+  (connection_info.app_id). Real socket addresses carry a hashed app_id
+  that socket_app rejects, so this is what tells the window which app the
+  bridge answers with, and what Delete Slack app gives up the tokens of."""
+  info = hello.get("connection_info")
+  found = info.get("app_id") if isinstance(info, dict) else None
+  return found if isinstance(found, str) and SLACK_APP_ID.fullmatch(found) else ""
+
+
+async def peek_hello_app(url: str) -> str:
+  """The Slack app a socket address belongs to, read from its hello on a
+  short-lived connection ("" when it can't say). For a run whose remembered
+  app has no sign-in: the remembered app may be gone (deleted, replaced), and
+  waiting for socket_loop's hello can't correct it, since the run stops at
+  the bot key check before connecting."""
+  from websockets.asyncio.client import connect
+  try:
+    async with connect(url, open_timeout=20, max_size=4 * 1024 * 1024) as ws:
+      return hello_app(json.loads(await asyncio.wait_for(ws.recv(), timeout=20)))
+  except Exception:  # noqa: BLE001 - unknown: the run keeps the app it remembers
+    return ""
 
 
 async def run(api: Mobius, state: State, origin: str) -> int:
   bridge = Bridge(api, state, origin=origin)
+  # The Slack setup this run starts from: when it changes, the run hands over (watch_setup).
+  try:
+    setup = await asyncio.to_thread(api.setup_marks)
+  except Exception:  # noqa: BLE001 - watch_setup takes its first good read instead
+    setup = None
   # The app-level token's Slack app as last seen: choosing with it before the
   # wait below needs no borrow.
   known_app = state.data.get("slack_app", "")
@@ -3498,7 +3866,11 @@ async def run(api: Mobius, state: State, origin: str) -> int:
   retry_at = state.data.get("key_retry_at", 0)
   # A new or renewed Add to Slack sign-in changes the bot key: try it now, not after the wait.
   choice = bot_key if api.bot_ready else f"{bot_key}?"
-  if time.time() < retry_at and state.data.get("key_retry_bot", BOT_KEY) == choice:
+  # Keys just allowed in the window: try now, not after the wait.
+  waiting = time.time() < retry_at and state.data.get("key_retry_bot", BOT_KEY) == choice
+  if waiting and await asyncio.to_thread(api.keys_allowed_at) > retry_at - KEY_RETRY_SECONDS:
+    waiting = False
+  if waiting:
     # Waiting before asking the vault again; keep the window's status fresh.
     write_status(api, None, **(state.data.get("last_status") or {"state": "needs_keys"}))
     return 0
@@ -3506,7 +3878,10 @@ async def run(api: Mobius, state: State, origin: str) -> int:
     # Proves the app key and names its Slack app, which the bot key must match.
     app_problem = None
     try:
-      slack_app = socket_app(await bridge.slack("apps.connections.open", key=APP_KEY))
+      opened = await bridge.slack("apps.connections.open", key=APP_KEY)
+      slack_app = socket_app(opened)
+      if not slack_app and api.signin_other_app:
+        slack_app = await peek_hello_app(str(opened.get("url") or ""))
     except (VaultDenied, SlackError) as exc:
       app_problem, slack_app = exc, ""
     if slack_app and slack_app != known_app:
@@ -3524,10 +3899,14 @@ async def run(api: Mobius, state: State, origin: str) -> int:
       raise
     if app_problem:
       raise app_problem
-  except (VaultDenied, SlackError) as exc:
+    if slack_app and slack_app != bridge.bot_app:
+      raise AppMismatch(APP_MISMATCH)
+    bridge.verified_app = slack_app or ""
+  except (VaultDenied, SlackError, AppMismatch) as exc:
+    code = dead_token(exc)
     status = {
       "state": "needs_keys" if isinstance(exc, VaultDenied) else "error",
-      "detail": str(exc)[:200],
+      "detail": (APP_GONE.format(code=code) if code else str(exc))[:200],
     }
     state.data["key_retry_at"] = time.time() + KEY_RETRY_SECONDS
     state.data["key_retry_bot"] = choice
@@ -3550,16 +3929,26 @@ async def run(api: Mobius, state: State, origin: str) -> int:
     await bridge.adopt_refused_pressers()
   except Exception as exc:  # noqa: BLE001 - tried again next run
     state.log(outcome="error", detail=f"listing refused button presses: {str(exc)[:200]}")
+  try:
+    await bridge.greet_installer()
+  except Exception as exc:  # noqa: BLE001 - tried again next run
+    state.log(outcome="error", detail=f"greeting who added the app: {str(exc)[:200]}")
   beat = asyncio.create_task(heartbeat(bridge))
   decisions = asyncio.create_task(watch_decisions(bridge))
   scheduled = asyncio.create_task(run_schedules(bridge))
   watching = asyncio.create_task(watch_channels(bridge))
   releasing = asyncio.create_task(watch_releases(bridge))
   learning = asyncio.create_task(learn_channels(bridge))
+  stopped = None  # the status a run that can't go on leaves for the window
   try:
-    await socket_loop(bridge, time.time() + RUN_SECONDS)
+    if await hold(bridge, time.time() + RUN_SECONDS, setup):
+      state.log(outcome="reconnecting", detail="The Slack app setup changed in the window; connecting with it.")
   except VaultDenied as exc:
-    write_status(api, bridge, state="needs_keys", detail=str(exc)[:200])
+    stopped = {"state": "needs_keys", "detail": str(exc)[:200]}
+  except SlackError as exc:  # a dead token: the next run reports it again and waits
+    stopped = {"state": "error", "detail": APP_GONE.format(code=dead_token(exc))[:200]}
+  except AppMismatch as exc:  # the next run chooses the bot key for the socket's app again
+    stopped = {"state": "error", "detail": str(exc)[:200]}
   finally:
     beat.cancel()
     decisions.cancel()
@@ -3569,8 +3958,11 @@ async def run(api: Mobius, state: State, origin: str) -> int:
     learning.cancel()
   if bridge.inflight:  # let requests already taken reach Möbius before handing over
     await asyncio.wait(bridge.inflight, timeout=60)
-  write_status(api, bridge, state="restarting",
-               detail="Reconnecting with a fresh run; replies in progress continue.")
+  if stopped:
+    write_status(api, bridge, **stopped)
+  else:
+    write_status(api, bridge, state="restarting",
+                 detail="Reconnecting with a fresh run; replies in progress continue.")
   tasks = [*bridge.watchers.values(), *bridge.schedule_tasks.values(), *bridge.look_tasks.values()]
   if bridge.learn_task:
     tasks.append(bridge.learn_task)
@@ -3591,7 +3983,73 @@ def main() -> int:
   except Exception:  # noqa: BLE001 - links back are optional
     origin = ""
   learn_slug(api, state)
+  reset_team(api, state)
   return asyncio.run(run(api, state, origin))
+
+
+def reset_team(api: Mobius, state: State) -> None:
+  """After the window deleted a Slack app (it writes TEAM_RESET_FILE first,
+  which closes dispatch (Bridge.reset_pending), then clears the Team page's
+  access and the integration audiences and marks the file cleared), forget
+  the workspace members and access requests this job remembers, publish the
+  emptied list, and turn off every optional connection the app was allowed
+  (Gmail, Google Calendar). Once per reset; anything that fails is tried
+  again on the next run. When it is all done the job marks the file done
+  ({"at", "op", "done_at"}): until then Integrations offers no Turn on, so a
+  connection allowed after the delete is never one this reset withdraws. The
+  note's op (the window's delete operation) is what makes it a new reset."""
+  path = f"/api/storage/apps/{api.app_id}/{TEAM_RESET_FILE}"
+  try:
+    status, headers, payload = api.request("GET", path)
+    reset = json.loads(payload) if status == 200 else None
+  except Exception:  # noqa: BLE001 - storage can't say: try next run
+    return
+  at = reset.get("at") if isinstance(reset, dict) else None
+  if not isinstance(at, (int, float)) or isinstance(at, bool) or reset.get("done_at"):
+    return
+  if reset.get("cleared") is not True:
+    return  # the window is still clearing its side: dispatch stays closed meanwhile
+  # The delete operation's id names the reset (the window's clock need not
+  # move forward); a note without one, from before ids, goes by its time.
+  op = reset.get("op") if isinstance(reset.get("op"), str) and reset.get("op") else None
+  handled = state.data.get("team_reset_op") == op if op else at <= state.data.get("team_reset_at", 0)
+  if not handled:
+    state.data["members"] = {}
+    state.data["requests"] = {}
+    state.save()
+    done = True
+    try:
+      status, _, _ = api.request(
+        "PUT", f"/api/storage/apps/{api.app_id}/{REQUESTS_FILE}",
+        {"requests": [], "members": [], "updated_at": int(time.time())})
+      done = status < 300
+      status, _, payload = api.request("GET", f"/api/apps/{api.app_id}/connections")
+      allowed = [c.get("connection") for c in (json.loads(payload).get("connections") or [])
+                 if c.get("allowed")] if status == 200 else None
+      if allowed is None:
+        done = False
+      for connection in allowed or []:
+        status, _, _ = api.request("DELETE", f"/api/apps/{api.app_id}/connections", {"connection": connection})
+        done = done and status < 300
+    except Exception as exc:  # noqa: BLE001 - try again next run
+      state.log(outcome="error", detail=f"forgetting the deleted app's team: {str(exc)[:200]}")
+      done = False
+    if not done:
+      state.save()
+      return
+    state.data["team_reset_at"] = at
+    if op:
+      state.data["team_reset_op"] = op
+    state.log(outcome="team reset", detail="Forgot the Team list and turned off integrations after the Slack app was deleted.")
+    state.save()
+  # Only the marker this run read: a newer delete's marker is left for the next run.
+  etag = {k.lower(): v for k, v in (headers or {}).items()}.get("etag")
+  try:
+    api.request("PUT", path, {"at": at, **({"op": op} if op else {}), "cleared": True,
+                              "done_at": int(time.time() * 1000)},
+                headers={"If-Match": etag} if etag else None)
+  except Exception:  # noqa: BLE001 - marked done on the next run
+    pass
 
 
 def learn_slug(api: Mobius, state: State) -> None:

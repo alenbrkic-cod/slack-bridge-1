@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  Analytics, CheckCircleFilled, Copy, ExclamationMarkCircle, Key, Reload, Chat, ChevronDown, ChevronRight, Chats, Calendar, Clock, History, Home, Lightbulb, Members, Settings,
+  Analytics, CheckCircleFilled, Copy, ExclamationMarkCircle, Key, Reload, Chat, ChevronDown, ChevronRight, Chats, Calendar, Clock, ConnectApps, History, Home, Lightbulb, Members, Plus, Settings,
 } from '@openai/apps-sdk-ui/components/Icon'
 import { People, PEOPLE_CSS, usePeople } from './People.jsx'
-import { SlackApp, SLACK_APP_CSS } from './SlackApp.jsx'
+import { DeleteAppCard, DELETE_APP_CSS, DELETED_FILE, SlackApp, SLACK_APP_CSS, stillDeleted, useOwedCleanup } from './SlackApp.jsx'
 import { CreateApp, CREATE_APP_CSS } from './CreateApp.jsx'
 import { Channels, CHANNELS_CSS, useChannels } from './Channels.jsx'
 import { Approvals, APPROVALS_CSS, useApprovals } from './Approvals.jsx'
 import { Skills, SKILLS_CSS, useDrafts, useSharedSkills } from './Skills.jsx'
 import { Usage, USAGE_CSS } from './Usage.jsx'
 import { AddToSlack, BOT_SITES, useBotSignin } from './SignIn.jsx'
+import { Integrations, INTEGRATIONS_CSS, useAudiences, useIntegrations } from './Integrations.jsx'
 
 const BOT_KEY = 'slack-bot-token'
 const APP_KEY = 'slack-app-token'
@@ -40,6 +41,8 @@ const BOT_EVENTS = ['app_mention', 'message.im', 'message.channels', 'message.gr
 // What the bridge needs from its Slack app (SlackApp.jsx checks and adds these).
 const NEEDS = { scopes: BOT_SCOPES, events: BOT_EVENTS }
 const STALE_SECONDS = 180
+// Key answers that turn into 'granted' only when the owner has just allowed the key.
+const JUST_ALLOWED = new Set(['pending', 'denied', 'paused', 'sites-pending'])
 // The bridge job writes schedules.json (it alone adds and runs schedules);
 // this window writes only schedule-owner.json, the owner's pauses, deletions and
 // the schedules given full access (every other schedule runs with the web only).
@@ -67,6 +70,7 @@ const PAGES = [
   { id: 'scheduled', label: 'Scheduled tasks', Icon: Calendar },
   { id: 'skills', label: 'Skills', Icon: Lightbulb },
   { id: 'team', label: 'Team', Icon: Members },
+  { id: 'integrations', label: 'Integrations', Icon: ConnectApps },
   { id: 'usage', label: 'Usage', Icon: Analytics },
   { id: 'logs', label: 'Logs', Icon: History },
 ]
@@ -553,7 +557,9 @@ function Schedules({ state }) {
 
 export default function App({ token, appId }) {
   const [status, setStatus] = useState(null)
+  const [deleted, setDeleted] = useState(null) // SlackApp.jsx DELETED_FILE: the Slack app deleted from here
   const [keys, setKeys] = useState({})
+  const keysSeen = useRef({}) // the last check's answers, to notice a key just allowed
   const [asking, setAsking] = useState(false)
   // An app made for Add to Slack signs its bot in instead of a pasted bot
   // token: then only the app-level token is asked for.
@@ -572,6 +578,15 @@ export default function App({ token, appId }) {
   const channels = useChannels()
   const reloadChannels = channels.reload
   const approvals = useApprovals()
+  const integrations = useIntegrations(token, appId)
+  // Back from Settings mid-way through turning on an integration, in a new
+  // frame: open where the owner was, so the allow step follows.
+  const resumeTo = integrations.resumeTo
+  useEffect(() => { if (resumeTo) go('integrations') }, [resumeTo, go])
+  // A delete whose cleanup didn't all save finishes when the app opens.
+  const owedCleanup = useOwedCleanup(token)
+  const audiences = useAudiences()
+  const reloadAudiences = audiences.reload
   const reloadApprovals = approvals.reload
   const shared = useSharedSkills()
   const reloadShared = shared.reload
@@ -585,6 +600,7 @@ export default function App({ token, appId }) {
       const value = await window.mobius.storage.get('status.json')
       setStatus(value || null)
       setError('')
+      setDeleted(await window.mobius.storage.get(DELETED_FILE).catch(() => null))
     } catch {
       setError('Couldn’t read the bridge status. It will retry.')
     }
@@ -595,11 +611,15 @@ export default function App({ token, appId }) {
     reloadShared()
     reloadDrafts()
     reloadChatList()
-  }, [reloadPeople, reloadSchedules, reloadChannels, reloadApprovals, reloadShared, reloadDrafts, reloadChatList])
+    reloadAudiences()
+  }, [reloadPeople, reloadSchedules, reloadChannels, reloadApprovals, reloadShared, reloadDrafts, reloadChatList, reloadAudiences])
 
-  const askForKeys = useCallback(async () => {
-    setAsking(true)
-    setError('')
+  const cleanupPhase = owedCleanup?.phase
+  useEffect(() => { if (cleanupPhase === 'done') load() }, [cleanupPhase, load])
+
+  // quiet: a re-check while a key waits on the owner, with no busy button.
+  const checkKeys = useCallback(async (quiet = false) => {
+    if (!quiet) { setAsking(true); setError('') }
     const next = {}
     for (const request of keyRequests) {
       try {
@@ -619,10 +639,24 @@ export default function App({ token, appId }) {
         next[request.key] = 'error'
       }
     }
+    // A token the owner just allowed (seen waiting or refused before): tell
+    // the bridge, which reconnects with it even while an old connection runs.
+    const before = keysSeen.current
+    keysSeen.current = next
+    if (Object.entries(next).some(([key, value]) => value === 'granted' && JUST_ALLOWED.has(before[key]))) {
+      window.mobius.storage.set('keys-allowed.json', { at: Date.now() }).catch(() => {})
+    }
     setKeys(next)
-    setAsking(false)
-    try { await window.mobius.storage.set('keys-asked.json', { at: Date.now() }) } catch { /* only a hint */ }
+    if (!quiet) setAsking(false)
   }, [token, signin.key]) // eslint-disable-line react-hooks/exhaustive-deps
+  const askForKeys = useCallback(() => checkKeys(false), [checkKeys])
+  // While the owner answers the window over this app, notice their answer.
+  const keyWaiting = Object.values(keys).some((v) => v === 'pending' || v === 'sites-pending')
+  useEffect(() => {
+    if (!keyWaiting) return undefined
+    const timer = setInterval(() => { if (window.mobius.visible !== false) checkKeys(true) }, 5000)
+    return () => clearInterval(timer)
+  }, [keyWaiting, checkKeys])
 
   useEffect(() => {
     load()
@@ -630,18 +664,41 @@ export default function App({ token, appId }) {
     const off = window.mobius.onVisibilityChange?.((visible) => { if (visible) load() })
     return () => { clearInterval(timer); off?.() }
   }, [load])
-  // Re-check the keys asked for before, once it's known which ones they are.
-  useEffect(() => {
-    if (!signin.loaded) return
-    window.mobius.storage.get('keys-asked.json').then((asked) => { if (asked) askForKeys() }).catch(() => {})
-  }, [signin.loaded, askForKeys])
+  // Keys are asked for only when the owner presses a button: every ask can
+  // open the vault's window over this app, and on open it would come before
+  // the steps that say where each token comes from. Until then a token's
+  // answer is unknown here, and its row shows no badge.
 
   const fresh = status && Date.now() / 1000 - (status.updated_at || 0) < STALE_SECONDS
   // The bridge rewrites its status at least once a minute; stale means stopped.
   let stateName = status?.state || 'offline'
   if (!fresh) stateName = 'offline'
-  const view = STATES[stateName] || STATES.offline
+  // The Slack app was deleted from here: until another app connects, say so,
+  // even while the bridge hasn't noticed yet.
+  const appDeleted = stillDeleted(deleted, status, signin)
+  // A deleted app reads as no app yet, as on a fresh install: no "deleted"
+  // status, Home leads with Create new app.
+  const view = appDeleted ? STATES.needs_keys : STATES[stateName] || STATES.offline
+  // A Slack app is connected: answering now, or briefly refreshing a
+  // connection the bridge already had. Home offers Create new app otherwise.
+  const appConnected = !appDeleted && (stateName === 'connected' || (view.tone === 'busy' && !!status?.bot))
+  // Another app connected since: the note has done its job.
+  useEffect(() => {
+    if (!deleted || appDeleted || stateName !== 'connected') return
+    setDeleted(null)
+    window.mobius.storage.set(DELETED_FILE, null).catch(() => {})
+  }, [deleted, appDeleted, stateName])
   const widening = (value) => typeof value === 'string' && value.startsWith('sites-')
+  // Every key allowed while the bridge waits for keys: tell it, so it checks
+  // on its next run instead of finishing its 10-minute wait. Once per wait.
+  const keysAllowed = keyRequests.length > 0 && keyRequests.every((r) => keys[r.key] === 'granted' || widening(keys[r.key]))
+  const toldAllowed = useRef(false)
+  useEffect(() => {
+    if (stateName !== 'needs_keys') { toldAllowed.current = false; return }
+    if (!keysAllowed || toldAllowed.current) return
+    toldAllowed.current = true
+    window.mobius.storage.set('keys-allowed.json', { at: Date.now() }).catch(() => { toldAllowed.current = false })
+  }, [stateName, keysAllowed])
   // A declined site is settled: asking again only gets the same refusal, so
   // it counts as ready and the owner changes it in Settings › Keys.
   const imagesDeclined = (value) => value === 'sites-denied'
@@ -660,15 +717,18 @@ export default function App({ token, appId }) {
     team: people.pending?.length ? { value: people.pending.length, you: true } : null,
   }
 
+  // Waiting for keys shows on Settings, above the tokens it waits for; Home
+  // then leads with Create new app.
+  const waitingForKeys = stateName === 'needs_keys' || appDeleted
   let sub = 'Möbius checks for the connection every minute.'
-  if (stateName === 'connected') {
+  if (waitingForKeys && signinNeeded) {
+    sub = 'Press Add to Slack below to sign the bridge in to your Slack workspace. It connects within a few minutes.'
+  } else if (waitingForKeys && signin.key) {
+    sub = 'Add the app-level token below. The bridge connects within a few minutes of approval.'
+  } else if (waitingForKeys) {
+    sub = 'Add the two Slack tokens below. The bridge connects within a few minutes of approval.'
+  } else if (stateName === 'connected') {
     sub = `Answering as @${status.bot?.name || 'bot'} in ${status.bot?.team || 'your workspace'}${status.since ? `, since ${ago(status.since)}` : ''}.`
-  } else if (stateName === 'needs_keys' && signinNeeded) {
-    sub = `Press Add to Slack${signin.paste ? ' in Settings' : ''} to sign the bridge in to your Slack workspace. It connects within a few minutes.`
-  } else if (stateName === 'needs_keys' && signin.key) {
-    sub = 'Add the app-level token in Settings. The bridge connects within a few minutes of approval.'
-  } else if (stateName === 'needs_keys') {
-    sub = 'Add the two Slack tokens in Settings. The bridge connects within a few minutes of approval.'
   } else if (stateName === 'error') {
     sub = status?.detail || 'Check your Slack app setup in Settings.'
   } else if (stateName === 'offline') {
@@ -684,12 +744,13 @@ export default function App({ token, appId }) {
     if (value === 'sites-pending') return <span className="sb-badge warn">Images: waiting for you</span>
     if (value === 'sites-denied') return <span className="sb-badge bad">Images declined</span>
     if (widening(value)) return <span className="sb-badge warn">Images: not allowed yet</span>
-    return <span className="sb-badge">Not added</span>
+    // Not asked yet this visit (see checkKeys): unknown, so no claim.
+    return value === undefined ? null : <span className="sb-badge">Not added</span>
   }
 
   return (
     <div className="sb-root">
-      <style>{CSS + PEOPLE_CSS + SLACK_APP_CSS + CREATE_APP_CSS + CHANNELS_CSS + APPROVALS_CSS + SKILLS_CSS + USAGE_CSS}</style>
+      <style>{CSS + PEOPLE_CSS + SLACK_APP_CSS + CREATE_APP_CSS + DELETE_APP_CSS + CHANNELS_CSS + APPROVALS_CSS + SKILLS_CSS + USAGE_CSS + INTEGRATIONS_CSS}</style>
       <header className="sb-header">
         <div className="sb-brand">
           {appId && !iconFailed
@@ -805,6 +866,17 @@ export default function App({ token, appId }) {
             <People state={people} />
           </section>
         </div>
+      ) : page === 'integrations' ? (
+        <div className="sb-wrap">
+          <header className="sb-page-head">
+            <h1>Integrations</h1>
+            <p className="sb-sub">
+              Connect the tools you use and let the bot do tasks across them. Each stays off until you
+              turn it on. Then everyone with full access can use it, or only the people you choose.
+            </p>
+          </header>
+          <Integrations integrations={integrations} audiences={audiences} people={people.people} />
+        </div>
       ) : page === 'usage' ? (
         <div className="sb-wrap">
           <header className="sb-page-head">
@@ -862,13 +934,27 @@ export default function App({ token, appId }) {
           <header className="sb-page-head">
             <h1>Settings</h1>
             <p className="sb-sub">
-              Create the bridge’s Slack app, the Slack tokens it connects with, which of its chats show in
-              your Möbius chat list, and how your Slack app needs to be set up.
+              The Slack tokens the bridge connects with, which of its chats show in your Möbius chat list,
+              and how your Slack app needs to be set up.
             </p>
           </header>
-          <CreateApp token={token} needs={NEEDS} keysReady={keysReady} connected={stateName === 'connected'}
-            asking={asking} onAddTokens={askForKeys} signin={signin} appKey={keys[APP_KEY]} liveKey={status?.bot?.key} />
-
+          {waitingForKeys && (
+            <section className={`sb-hero tone-${view.tone}`} aria-live="polite">
+              <div className="sb-orb" aria-hidden="true" />
+              <div>
+                <h1>{view.title}</h1>
+                <p className="sb-sub">{sub}</p>
+                {status?.version && <p className="sb-version">Running version {status.version}</p>}
+                {!appConnected && (
+                  <div className="sb-actions">
+                    <button type="button" className="sb-btn quiet" onClick={() => go('home')}>
+                      <Plus width={16} height={16} aria-hidden="true" />No Slack app yet? Create one on Home
+                    </button>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
           <section className="sb-card">
             <h2>Slack tokens</h2>
             {signin.key && (
@@ -905,7 +991,7 @@ export default function App({ token, appId }) {
                     </div>
                   )}
                 </div>
-                {badge(widening(keys[r.key]) || stateName !== 'connected' ? keys[r.key] : 'granted')}
+                {badge(widening(keys[r.key]) || stateName !== 'connected' || appDeleted ? keys[r.key] : 'granted')}
               </div>
             ))}
             {!keysReady && !keyRequests.every((r) => keys[r.key] === 'granted' || imagesDeclined(keys[r.key])) && (
@@ -927,7 +1013,7 @@ export default function App({ token, appId }) {
             <h2>Slack app settings</h2>
             <p className="sb-sub" style={{ marginBottom: 12 }}>
               Already have a Slack app, or set one up by hand? It needs these settings. An app made with
-              Create new app has them all.
+              Create new app on Home has them all.
             </p>
             <ol className="sb-steps">
               <li><b>Socket Mode</b>: turn it on, and create an app-level token with <span className="sb-chip">connections:write</span>.</li>
@@ -945,16 +1031,22 @@ export default function App({ token, appId }) {
             <SlackApp token={token} needs={NEEDS} botKey={signin.signedIn === true ? signin.key : BOT_KEY}
               botReady={stateName === 'connected' || keys[BOT_KEY] === 'granted' || signin.signedIn === true} />
           </section>
+
+          <DeleteAppCard token={token} status={fresh ? status : null} deleted={deleted} signin={signin}
+            botKey={signin.signedIn === true ? signin.key : BOT_KEY}
+            botReady={!appDeleted && (stateName === 'connected' || keys[BOT_KEY] === 'granted' || signin.signedIn === true)}
+            owed={owedCleanup} onDeleted={load} />
         </div>
       ) : (
       <div className="sb-wrap">
+        {!waitingForKeys && (
         <section className={`sb-hero tone-${view.tone}`} aria-live="polite">
           <div className={`sb-orb ${view.tone === 'busy' ? 'busy' : ''}`} aria-hidden="true" />
           <div>
             <h1>{view.title}</h1>
             <p className="sb-sub">{sub}</p>
             {status?.version && <p className="sb-version">Running version {status.version}</p>}
-            {(['needs_keys', 'error', 'offline'].includes(stateName) || imagesWaiting || signinNeeded) && (
+            {!appDeleted && (['error', 'offline'].includes(stateName) || imagesWaiting || signinNeeded) && (
               <div className="sb-actions">
                 {/* Pasting the address back happens in Settings. */}
                 {signinNeeded && !signin.paste && <AddToSlack token={token} signin={signin} scopes={BOT_SCOPES} />}
@@ -965,8 +1057,12 @@ export default function App({ token, appId }) {
             )}
           </div>
         </section>
+        )}
 
         {error && <p className="sb-note" role="alert">{error}</p>}
+
+        <CreateApp token={token} needs={NEEDS} keysReady={keysReady} connected={appConnected}
+          asking={asking} onAddTokens={askForKeys} signin={signin} appKey={keys[APP_KEY]} liveKey={status?.bot?.key} />
 
         {fresh && status?.confinement === 'unavailable' && (
           <section className="sb-card sb-warn" role="status">

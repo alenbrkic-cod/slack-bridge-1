@@ -39,10 +39,21 @@ def test_limited_chats_are_not_told_about_the_calendar_they_cannot_reach():
   assert "Create meeting" not in core.conversation_prompt("12", core.LIMITED)
 
 
-def test_the_manifest_asks_only_for_google_calendar_and_gmail():
-  agent = json.loads((ROOT / "mobius.json").read_text())["agent"]
+def test_google_calendar_and_gmail_are_asked_for_only_when_turned_on():
+  manifest = json.loads((ROOT / "mobius.json").read_text())
+  agent = manifest["agent"]
   assert agent["scope"] == "admin"
-  assert agent["connections"] == ["google/calendar", "google/gmail"]   # never Drive
+  # Never Drive, and never in the first-open request: Integrations asks for each.
+  assert agent["optional_connections"] == ["google/calendar", "google/gmail"]
+  assert "connections" not in agent
+  assert "Integrations.jsx" in manifest["source_files"]
+
+
+def test_a_chat_without_google_points_the_owner_to_integrations():
+  prompt = core.system_prompt("12", core.FULL)
+  assert "turn on Google Meet meetings in Slack Bridge › Integrations" in prompt
+  assert "turn on Email in Slack Bridge › Integrations" in prompt
+  assert "and don't draft one" in prompt
 
 
 def test_full_chats_send_email_only_after_an_approved_draft():

@@ -117,9 +117,10 @@ splitting across pages, then print it with the built-in browser: \
 page's title, and check it before you reply.
 """
 
-# Only a full-access chat reaches the owner's Google Calendar: Möbius gives
-# the connection this app declares (mobius.json agent.connections) to the
-# bridge's unconfined chats and never to a Limited person's confined one.
+# Only a full-access chat reaches the owner's Google Calendar: once the owner
+# turns it on in Integrations (mobius.json agent.optional_connections), Möbius
+# gives it to the bridge's unconfined chats, never to a Limited person's
+# confined one. A chat learns which it has from Möbius's own context line.
 MEETINGS_PROMPT = """
 Meetings: when someone asks for a meeting or a Google Meet call, create it on \
 the owner's Google Calendar with the Google Calendar connection's create_event \
@@ -135,11 +136,12 @@ the time and the Meet link in the thread. Google may hold creating, changing \
 or deleting a meeting until the owner confirms it in Möbius; the bridge tells \
 the thread while it waits. If it is cancelled or expires, say so in the \
 thread, and never retry it another way. If this chat \
-has no Google Calendar tools, say the owner needs to connect Google Calendar \
-in Möbius (Settings › Google) and update Slack Bridge; don't try another way.
+has no Google Calendar tools, say the owner needs to turn on Google Meet \
+meetings in Slack Bridge › Integrations (with Google Calendar connected in \
+Möbius › Settings › Google); don't try another way.
 """
 
-# Gmail reaches only full-access chats too (mobius.json agent.connections).
+# Gmail reaches only full-access chats too, once turned on in Integrations.
 # Mail leaves under the owner's name and cannot be recalled, so every send
 # waits for a Send press on the exact draft, even when asked plainly. Every
 # full chat gets the send rule; only a thread is told how to draft, since the
@@ -156,8 +158,9 @@ nobody in Slack sees it, and cancels it if they don't within 5 minutes. The \
 bridge tells the thread while a send is held; if one is cancelled or expires, \
 say so in the thread, and never retry it another way. Reading the owner's mail is fine when someone asks, but never post private \
 mail contents beyond what the request needs. If this chat has no Gmail \
-tools, say the owner needs to connect Gmail in Möbius (Settings › Google) and \
-update Slack Bridge; don't try another way.
+tools, say the owner needs to turn on Email in Slack Bridge › Integrations \
+(with Gmail connected in Möbius › Settings › Google), and don't draft one; \
+don't try another way.
 """
 
 FULL_THREAD_EMAIL_PROMPT = """
@@ -380,7 +383,7 @@ def system_prompt(app_id: str, level: str = FULL) -> str:
 
 def conversation_prompt(app_id: str, level: str, who: str = "", where: str = "",
                         notes: list = (), shared: list = (), personal: list = (),
-                        slug: str = DEFAULT_SLUG) -> str:
+                        slug: str = DEFAULT_SLUG, withheld=()) -> str:
   """The standing instructions for a chat that answers people in a Slack
   thread: the rules, then who started it and where, then the shared skills,
   that person's skills and the channel's notes, so messages carry only what
@@ -389,6 +392,7 @@ def conversation_prompt(app_id: str, level: str, who: str = "", where: str = "",
   not. Callers pass only what this level may see."""
   return (system_prompt(app_id, level) + (SUGGEST_PROMPT + FULL_THREAD_MEETING_PROMPT + FULL_THREAD_EMAIL_PROMPT
                                        if level == FULL else "")
+          + (withheld_text(withheld) if level == FULL else "")
           + conversation_facts(who, where, notes, shared, personal, slug))
 
 
@@ -408,28 +412,120 @@ def conversation_facts(who: str, where: str, notes: list, shared: list = (),
   return text
 
 
-def start_access(level: str, slug: str = DEFAULT_SLUG) -> dict:
-  """What a chat start asks Möbius for at this level (nothing for Full)."""
-  return {"agent_access": limited_access(slug)} if level != FULL else {}
+def start_access(level: str, slug: str = DEFAULT_SLUG, withheld=()) -> dict:
+  """What a chat start asks Möbius for at this level: Limited's confinement,
+  or for Full only when some integrations are kept from the person."""
+  if level != FULL:
+    return {"agent_access": limited_access(slug)}
+  access = integration_access(withheld)
+  return {"agent_access": access} if access else {}
 
 
-def thread_key(scope: str, level: str) -> str:
-  """One chat per Slack thread and level. A Full thread keeps the bare scope
-  it always had; a Limited one is its own chat, so a limited agent never
-  inherits a full-access chat's history (Möbius fixes a chat's access when
-  it starts)."""
-  return scope if level == FULL else f"{scope}:{level}"
+# Who may use each integration: integrations.json, written only by the
+# window's Integrations page, {"audiences": {"google/gmail": {"who":
+# "chosen", "people": [{"id", "name"}]}}}. With no file at all (NEVER_SAVED),
+# or no entry in a saved table, an integration is for everyone with full
+# access, as is one saved as "who": "full"; "chosen" keeps it to the people
+# named. A saved file the job can't interpret (any file without an "audiences"
+# table, {} included, an entry without a known "who", a "chosen" entry whose
+# people aren't a list of {"id"}) keeps it from everyone: only a rule that was
+# never written opens it. Integrations.jsx audienceOf reads it the same way.
+# Limited chats never get one: Möbius gives a confined chat none of the
+# owner's connections.
+INTEGRATIONS_FILE = "integrations.json"
+# mobius.json agent.optional_connections, in a fixed order.
+OPTIONAL_CONNECTIONS = ("google/calendar", "google/gmail")
+INTEGRATION_NAMES = {"google/calendar": "Google Meet meetings", "google/gmail": "Gmail"}
+INVALID_AUDIENCE = "invalid"
+NEVER_SAVED = type("NeverSaved", (), {"__repr__": lambda self: "NEVER_SAVED"})()  # no integrations.json
 
 
-def known_thread_key(threads, scope: str, level: str) -> str:
+def audience_rule(audiences, name: str):
+  """One integration's saved rule: "full", a frozenset of the chosen people's
+  ids, or INVALID_AUDIENCE. ``audiences`` is the file as read, or NEVER_SAVED
+  when there is no file (never configured)."""
+  if audiences is NEVER_SAVED:
+    return "full"
+  if not isinstance(audiences, dict):
+    return INVALID_AUDIENCE
+  table = audiences.get("audiences")
+  if not isinstance(table, dict):
+    return INVALID_AUDIENCE
+  if name not in table:
+    return "full"
+  entry = table[name]
+  if not isinstance(entry, dict):
+    return INVALID_AUDIENCE
+  who = entry.get("who")
+  if who == "full":
+    return "full"
+  people = entry.get("people")
+  if who != "chosen" or not isinstance(people, list):
+    return INVALID_AUDIENCE
+  ids = [p.get("id") if isinstance(p, dict) else None for p in people]
+  if not all(isinstance(i, str) and i for i in ids):
+    return INVALID_AUDIENCE
+  return frozenset(ids)
+
+
+def withheld_integrations(audiences, uid: str) -> tuple[str, ...]:
+  """The integrations kept from this full-access person, in a fixed order."""
+  withheld = []
+  for name in OPTIONAL_CONNECTIONS:
+    rule = audience_rule(audiences, name)
+    if rule == "full" or (isinstance(rule, frozenset) and uid in rule):
+      continue
+    withheld.append(name)
+  return tuple(withheld)
+
+
+def integration_access(withheld) -> dict | None:
+  """A Full chat's access when integrations are kept from its person: the
+  bridge's own access, naming only the integrations they may use (Möbius
+  still gives each only while the owner has it turned on)."""
+  if not withheld:
+    return None
+  return {"connections": [n for n in OPTIONAL_CONNECTIONS if n not in withheld]}
+
+
+def thread_key(scope: str, level: str, withheld=()) -> str:
+  """One chat per Slack thread, level and set of integrations kept from the
+  person. A Full thread keeps the bare scope it always had; a Limited one is
+  its own chat, so a limited agent never inherits a full-access chat's history
+  (Möbius fixes a chat's access when it starts). A Full person kept from an
+  integration gets their own chat too, so they never inherit one that has it."""
+  if level != FULL:
+    return f"{scope}:{level}"
+  if not withheld:
+    return scope
+  return f"{scope}:without-" + "+".join(sorted(n.split("/")[-1] for n in withheld))
+
+
+def known_thread_key(threads, scope: str, level: str, withheld=()) -> str:
   """The key of the chat this thread continues at ``level``. A thread that
   an Ask first person started before 0.11.0 keeps its ``:ask`` chat now that
   they are Limited: both are confined the same way, so its history stays."""
-  key = thread_key(scope, level)
+  key = thread_key(scope, level, withheld)
   old = thread_key(scope, OLD_ASK)
   if level == LIMITED and key not in threads and old in threads:
     return old
   return key
+
+
+def thread_is_known(threads, scope: str) -> bool:
+  """Whether any agent chat already belongs to this Slack thread."""
+  return any(thread_key(scope, level) in threads for level in (*LEVELS, OLD_ASK)) or any(
+    key.startswith(f"{scope}:without-") for key in threads)
+
+
+def withheld_text(withheld) -> str:
+  """Tells a Full chat which integrations the owner kept from its person."""
+  if not withheld:
+    return ""
+  names = " and ".join(INTEGRATION_NAMES.get(n, n) for n in withheld)
+  return (f"\nIn this chat you can't use {names}: the owner lets only people they "
+          "chose use it, and the person you're answering isn't one of them. If they ask for "
+          "it, say so plainly and suggest they ask the owner; never try another way.\n")
 
 
 @dataclass(frozen=True)
@@ -639,6 +735,14 @@ REFUSED_BLOCKED = "blocked"
 REFUSED_REQUESTED = "asked for access"
 REFUSED_WAITING = "still waiting for access"
 ACCESS_GRANTED = "The Möbius owner gave you access. Ask me again and I'll get to work."
+
+
+def welcome_text(name: str) -> str:
+  """The direct message for whoever added the app to the workspace."""
+  name = (name or "").strip() or "your Möbius bot"
+  return (f"Hi, I'm {name}, your team's AI employee.\n\n"
+          "Message me here any time with a job, like research, a draft or a report. "
+          "If you want me to work in a channel too, @mention me in a thread there.")
 
 
 def _ids(entries) -> set[str]:
@@ -1055,7 +1159,22 @@ def split_markdown(text: str, limit: int = SLACK_MARKDOWN_LIMIT) -> list[str]:
 TABLE_MAX_ROWS = 100        # Slack's limits for one table block
 TABLE_MAX_COLUMNS = 20
 TABLE_MAX_CHARS = 10_000    # all cells of the tables in one message together
-_FENCE = re.compile(r"^\s*(```|~~~)")
+_FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+
+
+def _fence_line(line: str, fenced: str | None) -> tuple[bool, str | None]:
+  """Whether this line is a code fence, and the open fence's marker after it.
+  A fence closes only on a line of the same character at least as long as
+  the one that opened it and nothing else, so a shorter run of backticks
+  inside a longer fence stays code (CommonMark's rule)."""
+  if fenced:
+    marker = line.strip()
+    closes = len(marker) >= len(fenced) and marker == fenced[0] * len(marker)
+    return (True, None) if closes else (False, fenced)
+  opened = _FENCE_OPEN.match(line)
+  if not opened or (opened.group(1)[0] == "`" and "`" in opened.group(2)):
+    return False, None
+  return True, opened.group(1)
 _DELIMITER_CELL = re.compile(r"^:?-+:?$")
 _INLINE = re.compile(
   r"(?P<code>`+)(?P<code_text>.+?)(?P=code)"
@@ -1186,9 +1305,7 @@ def message_blocks(markdown: str) -> list[tuple[list[dict], str]]:
   i, fenced = 0, None
   while i < len(lines):
     line = lines[i]
-    fence = _FENCE.match(line)
-    if fence:
-      fenced = None if fenced == fence.group(1) else (fenced or fence.group(1))
+    fence, fenced = _fence_line(line, fenced)
     aligns = None
     if not fenced and not fence and "|" in line and i + 1 < len(lines):
       aligns = _delimiter(lines[i + 1])
@@ -1213,6 +1330,34 @@ def message_blocks(markdown: str) -> list[tuple[list[dict], str]]:
     i += 1
   flush()
   return [(m, "\n".join(src).strip()) for m, src in zip(messages, sources) if m]
+
+
+_LOCAL_LINK = re.compile(r"\]\((/(?![/\\])[^)\s]*)\)")
+_INLINE_CODE = re.compile(r"(`+)(.+?)\1")
+
+
+def absolute_links(markdown: str, origin: str) -> str:
+  """The answer with each Markdown link to a page of this Möbius
+  (``[Open](/shell/?app=…)``) pointed at its full address, so it opens from
+  Slack. Code, fenced or inline, is left as written. Without an origin the
+  text is unchanged."""
+  origin = (origin or "").rstrip("/")
+  if not origin or "](/" not in markdown:
+    return markdown
+  out, fenced = [], None
+  for line in markdown.split("\n"):
+    fence, fenced = _fence_line(line, fenced)
+    if fenced or fence:
+      out.append(line)
+      continue
+    parts, last = [], 0
+    for code in _INLINE_CODE.finditer(line):
+      parts.append(_LOCAL_LINK.sub(lambda m: f"]({origin}{m.group(1)})", line[last:code.start()]))
+      parts.append(code.group(0))
+      last = code.end()
+    parts.append(_LOCAL_LINK.sub(lambda m: f"]({origin}{m.group(1)})", line[last:]))
+    out.append("".join(parts))
+  return "\n".join(out)
 
 
 def fallback_text(markdown: str) -> str:
