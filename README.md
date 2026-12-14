@@ -540,9 +540,17 @@ after a button press (**Add Slack tokens**, **Add app-level token**, step
 1's **Allow**, or **Create in Slack** itself), never on opening the app, so the
 vault's window never covers the steps. When Create, Delete or the permissions
 check has to wait for the owner to allow `slack-config-token`, the card says
-so and reads the answer again every 2 seconds while the app is on screen, then
-carries on by itself, with no second press; **Keep it** withdraws a Delete
-while it waits. After a failed key check the job waits 10 minutes before asking
+so (and that Settings › Keys answers it where no window shows, as on the app's
+own page) and reads the answer again every 2 seconds while the app is on
+screen. Create and the checks then carry on by themselves, with no second
+press, and **Stop waiting** leaves the wait; three failed reads in a row end it
+with the reason. Delete only waits: the vault's window covers **Keep it**, so
+once the token is allowed the confirmation asks for **Delete for good** again.
+A wait belongs to its press, so a card that went away (a Slack app connected
+meanwhile, or the window closed) sends nothing on a late OK. One OK wakes every
+window waiting for it, so a window takes `creating.json` (a create-only write)
+before `apps.manifest.create`; another window that finds it held follows it to
+the app it made instead of making a second one. After a failed key check the job waits 10 minutes before asking
 the vault again, unless the window saw every key allowed since: while a key
 waits on the owner the window re-asks every 5 seconds, and once all are
 allowed while the job reports `needs_keys` it writes `keys-allowed.json`

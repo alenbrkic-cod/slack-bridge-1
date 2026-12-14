@@ -209,20 +209,34 @@ async function keyAsk(token, body) {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-// Asks to borrow the configuration token and, while the owner answers in the
-// window over this app (pasting the token there if it's new), waits for that
-// answer, so the button they pressed carries on by itself. Asking again only
-// reads the answer; the window's one way out is an answer. Resolves granted,
-// denied or paused, or 'gone' once live() is false. onWaiting runs once, when
-// the owner has to answer first.
+// Where the owner answers a key request: Möbius's window over this app, or,
+// where Möbius draws none (the app opened on its own page), Settings › Keys.
+export const ANSWER_WHERE = 'in the window over this app (or under Settings › Keys in Möbius, if no window shows)'
+
+// Asks to borrow the configuration token and, while the owner answers
+// (pasting the token there if it's new), waits for that answer, so the button
+// they pressed carries on by itself. Asking again only reads the answer.
+// Resolves granted, denied or paused, or 'gone' once live() is false, also
+// when it turns false while a read is on its way: live() names the press
+// this wait belongs to, so a card that went away or a Stop waiting acts on
+// nothing. onWaiting runs once, when the owner has to answer first. Three
+// failed reads in a row throw, so the card says why and can be pressed again.
 export async function waitForConfigKey(token, request = CONFIG_REQUEST, { live = () => true, onWaiting } = {}) {
   let status = await askForConfigKey(token, request)
+  if (!live()) return 'gone'
   if (status === 'pending') onWaiting?.()
+  let failed = 0
   while (status === 'pending') {
     await pause(2000)
     if (!live()) return 'gone'
     if (window.mobius.visible === false) continue
-    try { status = await askForConfigKey(token, request) } catch { /* the vault blinked: read it again next time */ }
+    try {
+      status = await askForConfigKey(token, request)
+      failed = 0
+    } catch {
+      if (++failed >= 3) throw new Problem('network', 'Möbius stopped answering while waiting for your OK on the Slack configuration token. Try again.')
+    }
+    if (!live()) return 'gone'
   }
   return status
 }
@@ -269,8 +283,15 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
   const [manifest, setManifest] = useState(null)
   const [reinstall, setReinstall] = useState(false)
   const [stale, setStale] = useState('') // Slack's words, while the owner declined a fresh token
+  const [waiting, setWaiting] = useState(false) // a check waits for the owner's OK on the token
   const live = useRef(true)
+  const press = useRef(null) // the Check press a wait belongs to; Stop waiting clears it
   useEffect(() => () => { live.current = false }, [])
+
+  function stopWaiting() {
+    press.current = null
+    setWaiting(false); setPhase('idle'); setMessage('')
+  }
 
   // Slack rejected the configuration token: ask for a fresh one over this
   // window. True once it's pasted, so the caller tries again.
@@ -288,13 +309,17 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
   }, [token])
 
   const check = useCallback(async () => {
+    const mine = {}
+    press.current = mine
+    const current = () => live.current && press.current === mine
     setPhase('checking'); setMessage('')
     try {
       const status = await waitForConfigKey(token, CONFIG_REQUEST, {
-        live: () => live.current,
-        onWaiting: () => setMessage('Allow Slack Bridge to use your Slack configuration token in the window over this app. If you don’t have one, create it under “Your App Configuration Tokens” on api.slack.com/apps and paste it there. Checking carries on by itself.'),
+        live: current,
+        onWaiting: () => { setWaiting(true); setMessage(`Allow Slack Bridge to use your Slack configuration token ${ANSWER_WHERE}. If you don’t have one, create it under “Your App Configuration Tokens” on api.slack.com/apps and paste it there. Checking carries on by itself.`) },
       })
       if (status === 'gone') return
+      setWaiting(false)
       if (status !== 'granted') {
         setPhase('needs-key')
         setMessage(status === 'denied'
@@ -313,6 +338,8 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
       setPhase('ready')
       try { await window.mobius.storage.set(SAVED, { appId: id, checkedAt: Date.now() }) } catch { /* only a hint */ }
     } catch (err) {
+      if (!current()) return
+      setWaiting(false)
       if (err.kind === 'stale-config') { if (await renewed(err.message)) check(); return }
       setPhase('error'); setMessage(err.message || 'Couldn’t check the Slack app.')
     }
@@ -433,8 +460,9 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
             </button>
           )}
           <button type="button" className={(plan?.next && phase !== 'saved') || stale ? 'sb-btn quiet' : 'sb-btn'} onClick={check} disabled={busy}>
-            <Reload width={18} height={18} />{phase === 'checking' ? 'Checking…' : plan ? 'Check again' : 'Check Slack app'}
+            <Reload width={18} height={18} />{waiting ? 'Waiting for your OK…' : phase === 'checking' ? 'Checking…' : plan ? 'Check again' : 'Check Slack app'}
           </button>
+          {waiting && <button type="button" className="sb-btn quiet" onClick={stopWaiting}>Stop waiting</button>}
         </div>
         <p className="sba-hint">Slack’s configuration tokens last 12 hours. When one runs out, Möbius asks you for a fresh one in a window over this app.</p>
         </>
@@ -1262,11 +1290,19 @@ export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = fal
     setPhase('deleting'); setMessage(''); setStale('')
     let journal = null
     try {
+      let waited = false
       const status = await waitForConfigKey(token, DELETE_REQUEST, {
         live: () => wanted(attempt),
-        onWaiting: () => { setPhase('allowing'); setMessage('Allow Slack Bridge to use your Slack configuration token in the window over this app (paste a fresh one there if asked). Deleting carries on by itself.') },
+        onWaiting: () => { waited = true; setPhase('allowing'); setMessage(`Allow Slack Bridge to use your Slack configuration token ${ANSWER_WHERE}, pasting a fresh one there if asked. Then press Delete for good, or Keep it.`) },
       })
       if (status === 'gone' || !wanted(attempt)) return
+      // Möbius's window covers Keep it while it asks, so an OK given there
+      // only allows the token: deleting still takes its own press here.
+      if (status === 'granted' && waited) {
+        setPhase('confirm')
+        setMessage(`Slack Bridge may use your Slack configuration token now. Press Delete for good to delete ${name}, or Keep it.`)
+        return
+      }
       if (status !== 'granted') {
         setPhase('needs-key')
         setMessage(status === 'denied'

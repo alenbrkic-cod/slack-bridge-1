@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { CheckCircleFilled, ExternalLink, Key, Plus, Reload } from '@openai/apps-sdk-ui/components/Icon'
-import { CONFIG_KEY, DeleteApp, FRESH_WORDS, Problem, configRequest, freshConfigToken, slackCall, waitForConfigKey } from './SlackApp.jsx'
+import { ANSWER_WHERE, CONFIG_KEY, DeleteApp, FRESH_WORDS, Problem, configRequest, freshConfigToken, slackCall, waitForConfigKey } from './SlackApp.jsx'
 import { AddToSlack, LOCAL_RETURN, SIGNIN_FILE, askForSignin, keepHeader, nextSignin, signinRedirect } from './SignIn.jsx'
 
 // Create new app: makes the bridge's own Slack app in one step through
@@ -21,6 +21,13 @@ import { AddToSlack, LOCAL_RETURN, SIGNIN_FILE, askForSignin, keepHeader, nextSi
 
 const CREATED = 'created-app.json' // { appId, name, at, signin?, previous? }: the app made here, until it connects
 const SAVED = 'slack-app.json' // SlackApp.jsx's remembered app id
+// { by, at }: the window making an app right now. One OK on the configuration
+// token wakes every window waiting for it, and Slack makes a new app for every
+// apps.manifest.create, so only the window holding this creates; the others
+// follow it to the app it made. A claim older than CLAIM_MS was left by a
+// window that closed mid-way (one create's calls end well within it).
+const CLAIM = 'creating.json'
+const CLAIM_MS = 6 * 60 * 1000
 const CONFIG_TOKEN_PAGE = 'https://api.slack.com/apps'
 const COLOR = '#4A154B'
 const NAME_MAX = 35
@@ -35,6 +42,34 @@ const CREATE_REQUEST = (() => {
   request.sites[0].paths.push('/api/apps.icon.set')
   return request
 })()
+
+const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+
+// Takes the create claim for this window, answering false while another
+// window holds a fresh one. Only an answer the server confirmed counts.
+async function claimCreate(by) {
+  const storage = window.mobius.storage
+  for (let tries = 0; tries < 2; tries += 1) {
+    const { value, version, offline } = await storage.getWithVersion(CLAIM)
+    if (offline) return false
+    if (value?.by && value.by !== by && Date.now() - (value.at || 0) < CLAIM_MS) return false
+    try {
+      const sent = await storage.durableWrite(CLAIM, { by, at: Date.now() }, version ? { ifMatch: version } : { ifNoneMatch: true })
+      return sent?.durability === 'synced'
+    } catch (err) {
+      if (err?.code !== 'conflict') throw err
+      // Someone wrote it between the read and the write: read it again.
+    }
+  }
+  return false
+}
+
+async function releaseCreate(by) {
+  const storage = window.mobius.storage
+  const { value, version } = await storage.getWithVersion(CLAIM)
+  if (value?.by !== by || !version) return
+  await storage.durableWrite(CLAIM, { by: '', at: 0 }, { ifMatch: version }).catch(() => {})
+}
 
 // The new app's icon (ICON_JPEG, the Möbius icon at 512 px, Slack's smallest
 // app icon), uploaded to the app Slack just made. Answers '' when Slack took
@@ -196,8 +231,26 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
   const [allowing, setAllowing] = useState(false)
   // Slack's words and which button, while the owner declined a fresh token.
   const [stale, setStale] = useState(null) // { words, create }
+  const [waiting, setWaiting] = useState(false) // a press waits for the owner's OK on the token
   const live = useRef(true)
+  // The Create or Check press a wait belongs to: Stop waiting, or a Slack
+  // app connecting meanwhile (this card then shows nothing), clears it, so a
+  // late OK sends nothing.
+  const press = useRef(null)
+  const connectedNow = useRef(connected)
+  connectedNow.current = connected
+  const windowId = useRef(newId())
   useEffect(() => () => { live.current = false }, [])
+  useEffect(() => {
+    if (!connected || !press.current) return
+    press.current = null
+    setWaiting(false); setPhase('idle'); setMessage('')
+  }, [connected])
+
+  function stopWaiting() {
+    press.current = null
+    setWaiting(false); setPhase('idle'); setMessage('')
+  }
 
   useEffect(() => {
     window.mobius.storage.get(CREATED)
@@ -258,13 +311,14 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
 
   // Borrowing the configuration token first asks the owner to allow it; the
   // pressed button carries on by itself once they do.
-  async function allowed(create) {
+  async function allowed(create, current) {
     const status = await waitForConfigKey(token, CREATE_REQUEST, {
-      live: () => live.current,
-      onWaiting: () => setMessage(`Allow Slack Bridge to use your Slack configuration token in the window over this app (paste it there if it’s new). ${create ? 'Creating' : 'Checking'} carries on by itself.`),
+      live: current,
+      onWaiting: () => { setWaiting(true); setMessage(`Allow Slack Bridge to use your Slack configuration token ${ANSWER_WHERE}, pasting it there if it’s new. ${create ? 'Creating' : 'Checking'} carries on by itself.`) },
     })
-    if (status === 'granted') { setMessage(''); return true }
     if (status === 'gone') return false
+    setWaiting(false)
+    if (status === 'granted') { setMessage(''); return true }
     setPhase('needs-key')
     setMessage(status === 'denied'
       ? `You declined Slack Bridge’s use of your Slack configuration token. Allow it in Settings › Keys › ${CONFIG_KEY}, then try again.`
@@ -274,16 +328,49 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
     return false
   }
 
+  // Another window holds the create claim: follow it to the app it makes
+  // instead of making a second one.
+  async function follow(current) {
+    setWaiting(true); setMessage('Another Slack Bridge window is creating the app. This one shows it once it’s made.')
+    while (current()) {
+      const [made, claim] = await Promise.all([
+        window.mobius.storage.getWithVersion(CREATED).catch(() => ({})),
+        window.mobius.storage.getWithVersion(CLAIM).catch(() => ({})),
+      ])
+      if (!current()) return
+      if (made.value?.appId) { press.current = null; setWaiting(false); setCreated(made.value); setPhase('idle'); setMessage(''); return }
+      if (!claim.value?.by || Date.now() - (claim.value.at || 0) >= CLAIM_MS) {
+        press.current = null; setWaiting(false); setPhase('idle')
+        setMessage('The other window stopped before it made an app. Press Create in Slack to try again.')
+        return
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+    }
+  }
+
   async function run(create) {
     if (problem) { setPhase('error'); setMessage(problem); return }
+    const mine = {}
+    press.current = mine
+    // This press, on a card that still offers Create: nothing connected meanwhile.
+    const current = () => live.current && press.current === mine && !connectedNow.current
     setPhase(create ? 'creating' : 'checking'); setMessage(''); setStale(null); setOrphan(null)
+    let claimed = false
     try {
-      if (!(await allowed(create))) return
+      if (!(await allowed(create, current))) return
       // Asked once on opening; an answer still on its way counts as "paste tokens".
       const redirectUri = redirect || null
       const manifest = JSON.stringify(bridgeManifest(name, needs, redirectUri))
       await slackCall(token, CONFIG_KEY, 'apps.manifest.validate', { manifest })
+      if (!current()) return
       if (!create) { setPhase('checked'); setMessage('Slack is happy with these settings.'); return }
+      claimed = await claimCreate(windowId.current)
+      if (!current()) return
+      if (!claimed) { await follow(current); return }
+      // Another window may have made one just before this one took the claim.
+      const made = await window.mobius.storage.getWithVersion(CREATED)
+      if (!current()) return
+      if (made.value?.appId) { setCreated(made.value); setPhase('idle'); return }
       let kept = null
       let refused = null
       // Never the key the bridge answers with: keeping again would sign it out.
@@ -323,9 +410,13 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
       } catch { /* the steps still show until this window closes */ }
       if (entry.signin) askToSignIn(entry.signin)
     } catch (err) {
+      if (!current()) return
+      setWaiting(false)
       if (err?.kind === 'stale-config') { await renewThenRun(err.message, create); return }
       setPhase('error')
       setMessage(err instanceof Problem || err?.message ? err.message : 'Couldn’t reach Slack. Try again.')
+    } finally {
+      if (claimed) await releaseCreate(windowId.current).catch(() => {})
     }
   }
 
@@ -474,6 +565,7 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
         <button type="button" className="sb-btn quiet" onClick={() => run(false)} disabled={busy}>
           {phase === 'checking' ? 'Checking…' : 'Check with Slack'}
         </button>
+        {waiting && <button type="button" className="sb-btn quiet" onClick={stopWaiting}>Stop waiting</button>}
       </div>
     </section>
   )
