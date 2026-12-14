@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { CheckCircleFilled, ExternalLink, Key, Plus, Reload } from '@openai/apps-sdk-ui/components/Icon'
-import { CONFIG_KEY, DeleteApp, FRESH_WORDS, Problem, askForConfigKey, configRequest, freshConfigToken, slackCall } from './SlackApp.jsx'
+import { CONFIG_KEY, DeleteApp, FRESH_WORDS, Problem, configRequest, freshConfigToken, slackCall, waitForConfigKey } from './SlackApp.jsx'
 import { AddToSlack, LOCAL_RETURN, SIGNIN_FILE, askForSignin, keepHeader, nextSignin, signinRedirect } from './SignIn.jsx'
 
 // Create new app: makes the bridge's own Slack app in one step through
@@ -256,16 +256,21 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
     return undefined
   }
 
-  // Borrowing the configuration token first asks the owner to allow it.
-  async function allowed() {
-    const status = await askForConfigKey(token, CREATE_REQUEST)
-    if (status === 'granted') return true
+  // Borrowing the configuration token first asks the owner to allow it; the
+  // pressed button carries on by itself once they do.
+  async function allowed(create) {
+    const status = await waitForConfigKey(token, CREATE_REQUEST, {
+      live: () => live.current,
+      onWaiting: () => setMessage(`Allow Slack Bridge to use your Slack configuration token in the window over this app (paste it there if it’s new). ${create ? 'Creating' : 'Checking'} carries on by itself.`),
+    })
+    if (status === 'granted') { setMessage(''); return true }
+    if (status === 'gone') return false
     setPhase('needs-key')
     setMessage(status === 'denied'
       ? `You declined Slack Bridge’s use of your Slack configuration token. Allow it in Settings › Keys › ${CONFIG_KEY}, then try again.`
       : status === 'paused'
         ? `Slack Bridge’s use of your Slack configuration token is paused. Switch it back on in Settings › Keys › ${CONFIG_KEY}.`
-        : 'Allow Slack Bridge to use your Slack configuration token in the dialog (paste it there if it’s new), then press the button again.')
+        : 'Möbius couldn’t tell whether Slack Bridge may use your Slack configuration token. Try again.')
     return false
   }
 
@@ -273,7 +278,7 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
     if (problem) { setPhase('error'); setMessage(problem); return }
     setPhase(create ? 'creating' : 'checking'); setMessage(''); setStale(null); setOrphan(null)
     try {
-      if (!(await allowed())) return
+      if (!(await allowed(create))) return
       // Asked once on opening; an answer still on its way counts as "paste tokens".
       const redirectUri = redirect || null
       const manifest = JSON.stringify(bridgeManifest(name, needs, redirectUri))

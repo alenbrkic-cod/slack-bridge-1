@@ -209,6 +209,24 @@ async function keyAsk(token, body) {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// Asks to borrow the configuration token and, while the owner answers in the
+// window over this app (pasting the token there if it's new), waits for that
+// answer, so the button they pressed carries on by itself. Asking again only
+// reads the answer; the window's one way out is an answer. Resolves granted,
+// denied or paused, or 'gone' once live() is false. onWaiting runs once, when
+// the owner has to answer first.
+export async function waitForConfigKey(token, request = CONFIG_REQUEST, { live = () => true, onWaiting } = {}) {
+  let status = await askForConfigKey(token, request)
+  if (status === 'pending') onWaiting?.()
+  while (status === 'pending') {
+    await pause(2000)
+    if (!live()) return 'gone'
+    if (window.mobius.visible === false) continue
+    try { status = await askForConfigKey(token, request) } catch { /* the vault blinked: read it again next time */ }
+  }
+  return status
+}
+
 // Slack rejected the configuration token: Möbius asks the owner, in a window
 // over this app, to paste a fresh one; the app never sees it. Resolves
 // 'saved' once pasted, 'declined' on Not now, 'gone' once live() is false,
@@ -272,16 +290,21 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
   const check = useCallback(async () => {
     setPhase('checking'); setMessage('')
     try {
-      const status = await askForConfigKey(token)
+      const status = await waitForConfigKey(token, CONFIG_REQUEST, {
+        live: () => live.current,
+        onWaiting: () => setMessage('Allow Slack Bridge to use your Slack configuration token in the window over this app. If you don’t have one, create it under “Your App Configuration Tokens” on api.slack.com/apps and paste it there. Checking carries on by itself.'),
+      })
+      if (status === 'gone') return
       if (status !== 'granted') {
         setPhase('needs-key')
         setMessage(status === 'denied'
           ? 'You declined Slack Bridge’s use of your Slack configuration token. Allow it in Settings › Keys › slack-config-token to edit the app from here.'
           : status === 'paused'
             ? 'Slack Bridge’s use of your Slack configuration token is paused. Switch it back on in Settings › Keys › slack-config-token.'
-            : 'Allow Slack Bridge to use your Slack configuration token in the dialog, then check again. If you don’t have one, create it under “Your App Configuration Tokens” on api.slack.com/apps and save it as slack-config-token.')
+            : 'Möbius couldn’t tell whether Slack Bridge may use your Slack configuration token. Check again.')
         return
       }
+      setMessage('')
       const id = appId || await findAppId(token, botKey)
       setAppId(id)
       const exported = await slackCall(token, CONFIG_KEY, 'apps.manifest.export', { app_id: id })
@@ -1160,7 +1183,7 @@ const DEFINITE = new Set(['slack', 'stale-config', 'vault', 'signin'])
 // setup: an app made here that the bridge never connected with, so deleting
 // it leaves no note for Home and doesn't say the bridge disconnects.
 export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = false, label = 'Delete Slack app', setup = false }) {
-  const [phase, setPhase] = useState('idle') // idle | finding | confirm | deleting | renewing | needs-key | asking | cleaning | owed | error | done
+  const [phase, setPhase] = useState('idle') // idle | finding | confirm | deleting | renewing | allowing | needs-key | asking | cleaning | owed | error | done
   const [message, setMessage] = useState('')
   const [stale, setStale] = useState('') // Slack's words, while the owner declined a fresh token
   const [owed, setOwed] = useState(null) // this delete's operation, while it asks the owner or owes a cleanup
@@ -1182,7 +1205,7 @@ export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = fal
   const name = nameOf(target || (app?.id ? { appId: app.id, name: app.name } : null))
   const Name = `${name[0].toUpperCase()}${name.slice(1)}`
   const canFind = !!app?.id || !!botReady
-  const busy = phase === 'deleting' || phase === 'renewing'
+  const busy = phase === 'deleting' || phase === 'renewing' || phase === 'allowing'
   const wanted = (attempt) => live.current && !!attempt && intent.current === attempt
 
   // Pin the app before asking: a known app, or the one the bot key names now.
@@ -1239,17 +1262,21 @@ export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = fal
     setPhase('deleting'); setMessage(''); setStale('')
     let journal = null
     try {
-      const status = await askForConfigKey(token, DELETE_REQUEST)
-      if (!wanted(attempt)) return
+      const status = await waitForConfigKey(token, DELETE_REQUEST, {
+        live: () => wanted(attempt),
+        onWaiting: () => { setPhase('allowing'); setMessage('Allow Slack Bridge to use your Slack configuration token in the window over this app (paste a fresh one there if asked). Deleting carries on by itself.') },
+      })
+      if (status === 'gone' || !wanted(attempt)) return
       if (status !== 'granted') {
         setPhase('needs-key')
         setMessage(status === 'denied'
           ? `You declined Slack Bridge’s use of your Slack configuration token for deleting. Allow it in Settings › Keys › ${CONFIG_KEY}, then try again.`
           : status === 'paused'
             ? `Slack Bridge’s use of your Slack configuration token is paused. Switch it back on in Settings › Keys › ${CONFIG_KEY}.`
-            : 'Allow Slack Bridge to use your Slack configuration token in the dialog (paste a fresh one there if asked), then press Delete again.')
+            : 'Möbius couldn’t tell whether Slack Bridge may use your Slack configuration token. Press Delete again.')
         return
       }
+      setPhase('deleting'); setMessage('')
       const id = attempt.appId
       // The app the confirmation named must still be the one here.
       if (attempt.viaKey) {
@@ -1391,7 +1418,7 @@ export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = fal
   }
 
   if (!canFind) return null
-  const confirming = phase === 'confirm' || phase === 'deleting' || phase === 'renewing'
+  const confirming = phase === 'confirm' || phase === 'deleting' || phase === 'renewing' || phase === 'allowing'
 
   return (
     <>
@@ -1425,7 +1452,7 @@ export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = fal
           </ul>
           <div className="sb-actions">
             <button type="button" className="sb-btn danger" onClick={() => remove()} disabled={busy}>
-              <Trash width={16} height={16} aria-hidden="true" />{phase === 'deleting' ? 'Deleting…' : phase === 'renewing' ? 'Waiting for a token…' : 'Delete for good'}
+              <Trash width={16} height={16} aria-hidden="true" />{phase === 'deleting' ? 'Deleting…' : phase === 'renewing' ? 'Waiting for a token…' : phase === 'allowing' ? 'Waiting for your OK…' : 'Delete for good'}
             </button>
             <button type="button" className="sb-btn quiet" onClick={cancel} disabled={phase === 'deleting'}>Keep it</button>
           </div>
