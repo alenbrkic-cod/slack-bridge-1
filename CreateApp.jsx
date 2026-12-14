@@ -21,20 +21,6 @@ import { AddToSlack, LOCAL_RETURN, SIGNIN_FILE, askForSignin, keepHeader, nextSi
 
 const CREATED = 'created-app.json' // { appId, name, at, signin?, previous? }: the app made here, until it connects
 const SAVED = 'slack-app.json' // SlackApp.jsx's remembered app id
-// { by, at, n, outcome? }: the window making an app right now. One OK on the
-// configuration token wakes every window waiting for it, and Slack makes a new
-// app for every apps.manifest.create, so only the window holding this creates.
-// Releasing it (by: '') carries the create's outcome in the same write, so
-// other windows learn what happened even when saving created-app.json failed:
-// { kind: 'made', entry }, 'none' (Slack refused, so no app was made) or
-// 'unknown' (Slack may have made one). A claim older than CLAIM_MS was left by
-// a window that closed mid-way (one create's calls end well within it), and
-// says nothing about whether Slack made an app. n counts every claim and
-// release: a Create press notes it when pressed, so whether it follows a
-// holder or reaches the claim after a release, a create that settled during
-// the press decides it (claimCreate), never a second create.
-const CLAIM = 'creating.json'
-const CLAIM_MS = 6 * 60 * 1000
 const CONFIG_TOKEN_PAGE = 'https://api.slack.com/apps'
 const COLOR = '#4A154B'
 const NAME_MAX = 35
@@ -49,52 +35,6 @@ const CREATE_REQUEST = (() => {
   request.sites[0].paths.push('/api/apps.icon.set')
   return request
 })()
-
-const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-
-// The claim as the server has it now.
-async function readClaim() {
-  const { value, version, offline } = await window.mobius.storage.getWithVersion(CLAIM)
-  if (offline) throw new Problem('network', 'Möbius couldn’t check whether another Slack Bridge window is creating the app. Try again.')
-  return { value: value || null, version, n: value?.n || 0 }
-}
-
-const holding = (value) => !!value?.by && Date.now() - (value.at || 0) < CLAIM_MS
-
-// What a create that ended in another window means here: a released claim's
-// outcome; an expired one, or one with none, can't tell.
-const endedAs = (value) => (!value?.by && value?.outcome) || { kind: 'unknown' }
-
-// Takes the create claim for the press that noted n = base. Answers 'took';
-// 'held' while another window holds it (or the write isn't confirmed); or
-// { outcome } when another window's create ended since the press, with an
-// app made or perhaps made: that decides the press instead of a second create.
-// One that made no app leaves the press free to create.
-async function claimCreate(by, base) {
-  for (let tries = 0; tries < 2; tries += 1) {
-    const { value, version, n } = await readClaim()
-    const mine = value?.by === by
-    if (!mine && holding(value)) return 'held'
-    if (!mine && n > base && endedAs(value).kind !== 'none') return { outcome: endedAs(value) }
-    try {
-      const sent = await window.mobius.storage.durableWrite(CLAIM, { by, at: Date.now(), n: n + 1 }, version ? { ifMatch: version } : { ifNoneMatch: true })
-      return sent?.durability === 'synced' ? 'took' : 'held'
-    } catch (err) {
-      if (err?.code !== 'conflict') throw err
-      // Someone wrote it between the read and the write: read it again.
-    }
-  }
-  return 'held'
-}
-
-async function releaseCreate(by, outcome) {
-  const { value, version, n } = await readClaim()
-  if (value?.by !== by || !version) return
-  await window.mobius.storage.durableWrite(CLAIM, { by: '', at: Date.now(), n: n + 1, outcome }, { ifMatch: version }).catch(() => {})
-}
-
-// Slack, or Möbius before sending, refused it: no app was made.
-const REFUSED = new Set(['slack', 'stale-config', 'vault'])
 
 // The new app's icon (ICON_JPEG, the Möbius icon at 512 px, Slack's smallest
 // app icon), uploaded to the app Slack just made. Answers '' when Slack took
@@ -264,7 +204,6 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
   const press = useRef(null)
   const connectedNow = useRef(connected)
   connectedNow.current = connected
-  const windowId = useRef(newId())
   useEffect(() => () => { live.current = false }, [])
   useEffect(() => {
     if (!connected || !press.current) return
@@ -334,15 +273,24 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
     return undefined
   }
 
-  // Borrowing the configuration token first asks the owner to allow it; the
-  // pressed button carries on by itself once they do.
+  // Borrowing the configuration token first asks the owner to allow it.
+  // Checking carries on by itself once they do. Creating only waits: one OK
+  // wakes every Slack Bridge window waiting for it, and Slack makes a new app
+  // for every apps.manifest.create, so an OK given in Möbius's window never
+  // creates by itself; Create in Slack takes its own press here.
   async function allowed(create, current) {
+    let waited = false
     const status = await waitForConfigKey(token, CREATE_REQUEST, {
       live: current,
-      onWaiting: () => { setWaiting(true); setMessage(`Allow Slack Bridge to use your Slack configuration token ${ANSWER_WHERE}, pasting it there if it’s new. ${create ? 'Creating' : 'Checking'} carries on by itself.`) },
+      onWaiting: () => { waited = true; setWaiting(true); setMessage(`Allow Slack Bridge to use your Slack configuration token ${ANSWER_WHERE}, pasting it there if it’s new. ${create ? 'Then press Create in Slack.' : 'Checking carries on by itself.'}`) },
     })
     if (status === 'gone') return false
     setWaiting(false)
+    if (status === 'granted' && create && waited) {
+      press.current = null; setPhase('idle')
+      setMessage('Slack Bridge may use your Slack configuration token now. Press Create in Slack to create the app.')
+      return false
+    }
     if (status === 'granted') { setMessage(''); return true }
     setPhase('needs-key')
     setMessage(status === 'denied'
@@ -353,33 +301,6 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
     return false
   }
 
-  // Another window holds the create claim: follow it to the app it makes
-  // instead of making a second one. Create is offered again only when that
-  // window said no app was made.
-  // Another window's create ended during this press: show the app it made,
-  // or say what happened; never create a second one from this press.
-  function settle(outcome) {
-    press.current = null; setWaiting(false); setPhase('idle')
-    if (outcome?.kind === 'made' && outcome.entry?.appId) { setCreated(outcome.entry); setMessage(''); return }
-    setMessage(outcome?.kind === 'none'
-      ? `Another Slack Bridge window’s create made no app${outcome.why ? `: ${outcome.why}` : '.'} Press Create in Slack to try again.`
-      : 'Another Slack Bridge window stopped creating the app, and Möbius can’t tell whether Slack made it. Check Slack’s apps page before pressing Create in Slack again.')
-  }
-
-  async function follow(current) {
-    setWaiting(true); setMessage('Another Slack Bridge window is creating the app. This one shows it once it’s made.')
-    while (current()) {
-      // The claim first, then the app: a release seen here was written after
-      // any app the other window saved.
-      const claim = await readClaim().catch(() => null)
-      const made = claim && await window.mobius.storage.getWithVersion(CREATED).catch(() => null)
-      if (!current()) return
-      if (made?.value?.appId) { settle({ kind: 'made', entry: made.value }); return }
-      if (made && !holding(claim.value)) { settle(endedAs(claim.value)); return }
-      await new Promise((resolve) => setTimeout(resolve, 2000))
-    }
-  }
-
   async function run(create) {
     if (problem) { setPhase('error'); setMessage(problem); return }
     const mine = {}
@@ -387,13 +308,7 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
     // This press, on a card that still offers Create: nothing connected meanwhile.
     const current = () => live.current && press.current === mine && !connectedNow.current
     setPhase(create ? 'creating' : 'checking'); setMessage(''); setStale(null); setOrphan(null)
-    let claimed = false
-    let outcome = { kind: 'none' } // what the claim's release tells other windows
     try {
-      // Where creating stood when pressed: a create another window ends after
-      // this decides this press.
-      const base = create ? (await readClaim()).n : 0
-      if (!current()) return
       if (!(await allowed(create, current))) return
       // Asked once on opening; an answer still on its way counts as "paste tokens".
       const redirectUri = redirect || null
@@ -401,21 +316,15 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
       await slackCall(token, CONFIG_KEY, 'apps.manifest.validate', { manifest })
       if (!current()) return
       if (!create) { setPhase('checked'); setMessage('Slack is happy with these settings.'); return }
-      const turn = await claimCreate(windowId.current, base)
-      claimed = turn === 'took'
+      // Another window may have made one since this card opened.
+      const made = await window.mobius.storage.getWithVersion(CREATED).catch(() => null)
       if (!current()) return
-      if (turn === 'held') { await follow(current); return }
-      if (!claimed) { settle(turn.outcome); return }
-      // Another window may have made one just before this one took the claim.
-      const made = await window.mobius.storage.getWithVersion(CREATED)
-      if (!current()) return
-      if (made.value?.appId) { setCreated(made.value); setPhase('idle'); return }
+      if (made?.value?.appId) { setCreated(made.value); setPhase('idle'); return }
       let kept = null
       let refused = null
       // Never the key the bridge answers with: keeping again would sign it out.
       const next = redirectUri ? nextSignin(await window.mobius.storage.get(SIGNIN_FILE).catch(() => null), liveKey) : null
       if (!current()) return // nothing awaited between here and sending it
-      outcome = { kind: 'unknown' }
       const result = await slackCall(token, CONFIG_KEY, 'apps.manifest.create', { manifest }, redirectUri ? {
         headers: { 'X-Vault-Keep': keepHeader(next.keep) },
         onHeaders: (h) => { kept = h.get('X-Vault-Kept'); refused = h.get('X-Vault-Keep-Refused') },
@@ -423,7 +332,6 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
       // Made to sign in, but the vault didn't keep its client: no way to finish
       // it, so nothing is saved and the owner deletes it and creates again.
       if (redirectUri && !kept) {
-        outcome = { kind: 'unknown' } // made, but only this window can finish it: by deleting it
         setOrphan({ id: result.app_id, name: name.trim() }); setPhase('error')
         setMessage(`Slack made ${name.trim()}, but Möbius couldn’t keep the details it needs for Add to Slack (${refused || 'no answer'}). Delete it below, then press Create in Slack again.`)
         return
@@ -435,7 +343,6 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
         entry.signin = kept
         if (next.previous) entry.previous = next.previous
       }
-      outcome = { kind: 'made', entry }
       setCreated(entry); setOrphan(null); setPhase('idle'); setMessage(''); setAllow('')
       try {
         await window.mobius.storage.set(CREATED, entry)
@@ -453,14 +360,11 @@ export function CreateApp({ token, needs, keysReady, connected, asking, onAddTok
       } catch { /* the steps still show until this window closes */ }
       if (entry.signin) askToSignIn(entry.signin)
     } catch (err) {
-      if (outcome.kind === 'unknown' && REFUSED.has(err?.kind)) outcome = { kind: 'none', why: err.message }
       if (!current()) return
       setWaiting(false)
       if (err?.kind === 'stale-config') { await renewThenRun(err.message, create); return }
       setPhase('error')
       setMessage(err instanceof Problem || err?.message ? err.message : 'Couldn’t reach Slack. Try again.')
-    } finally {
-      if (claimed) await releaseCreate(windowId.current, outcome).catch(() => {})
     }
   }
 
