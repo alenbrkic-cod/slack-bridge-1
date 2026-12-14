@@ -76,34 +76,38 @@ def test_a_card_closed_by_stop_or_time_is_not_waiting():
 
 
 def test_the_agents_own_question_is_not_a_google_hold():
-  assert core.google_hold(held_chat(header="Pick one")) is None
+  chat = held_chat(header="Pick one")
+  chat["messages"][-1]["blocks"][-1]["questions"][0].pop("owner_only")
+  assert core.google_hold(chat) is None
 
 
 def test_the_closed_notice_says_how_the_card_ended():
   hold = core.google_hold(held_chat())
-  assert core.google_hold_closed_text(hold, "Allow once").startswith("✅ **The Möbius owner allowed “Delete meeting”**")
+  assert core.google_hold_closed_text(hold, "Allow once").startswith("✅ **The Möbius owner allowed “Delete meeting”.**")
   assert core.google_hold_closed_text(hold, "Don't allow").startswith("🚫 **The Möbius owner didn't allow")
   assert core.google_hold_closed_text(hold, EXPIRED).startswith("⌛ **Nobody approved “Delete meeting” in time**")
-  assert core.google_hold_closed_text(hold, None) == "Google Calendar is no longer holding “Delete meeting”."
+  assert core.google_hold_closed_text(hold, None) == "Google Calendar is no longer waiting for approval of “Delete meeting”."
 
 
 def test_the_bridge_tells_the_thread_once_then_edits_the_notice_when_the_card_closes(tmp_path):
   api, b = make(tmp_path)
   thread = {"channel": "CDEV", "thread_ts": "1.1", "chat_id": "chat-1"}
   chat = held_chat()
-  asyncio.run(b.tell_google_hold(thread, chat))
-  asyncio.run(b.tell_google_hold(thread, chat))  # the next poll: same card
+  asyncio.run(b.tell_google_hold(thread, chat, core.google_hold(chat)))
+  asyncio.run(b.tell_google_hold(thread, chat, core.google_hold(chat)))  # the next poll: same card
   [post] = api.posts()
   assert post["thread_ts"] == "1.1"
   assert "holding “Delete meeting”" in post["blocks"][0]["text"]
+  assert "[Open approval in Möbius](https://m.example/shell/?chat=chat-1)" in post["blocks"][0]["text"]
+  assert "<https://m.example/shell/?chat=chat-1|Open approval in Möbius>" in post["text"]
   assert api.pushes() == []  # Möbius pushes the owner to its card itself
   thread["google_notice"]["ts"] = "1.5"  # what Slack answered (the fake answers no ts)
-  answer(chat, "Allow once")
-  asyncio.run(b.tell_google_hold(thread, chat))
-  asyncio.run(b.tell_google_hold(thread, chat))
+  answer(chat, "Don't allow")
+  asyncio.run(b.tell_google_hold(thread, chat, core.google_hold(chat)))
+  asyncio.run(b.tell_google_hold(thread, chat, core.google_hold(chat)))
   [edit] = [p for m, p in api.calls if m == "chat.update"]
   assert edit["ts"] == "1.5" and edit["channel"] == "CDEV"
-  assert edit["blocks"][0]["text"].startswith("✅ **The Möbius owner allowed “Delete meeting”** (Allow once)")
+  assert "didn't allow “Delete meeting”" in edit["blocks"][0]["text"]
   assert len(api.posts()) == 1
 
 
@@ -115,7 +119,8 @@ def test_following_a_thread_reports_the_hold_while_its_turn_waits_on_the_card(tm
   async def flow():
     await b.on_event(ev(type="message", channel_type="im", user="UANA", text="cancel Thursday's meeting",
                         ts="7.0", channel="DANA"))
-    api.chats["chat-1"].update(held_chat())
+    api.chats["chat-1"].update(held_chat(header=None, body="> Private meeting details"))
+    api.chats["chat-1"]["running"] = False  # an owner wait needn't report running
     for _ in range(100):
       if api.posts():
         break
@@ -127,6 +132,8 @@ def test_following_a_thread_reports_the_hold_while_its_turn_waits_on_the_card(tm
   asyncio.run(flow())
   texts = [p["blocks"][0]["text"] for p in api.posts()]
   assert "holding “Delete meeting”" in texts[0]
+  assert "https://m.example/shell/?chat=chat-1" in texts[0]
+  assert "Private meeting details" not in texts[0]
   assert texts[-1] == "Google cancelled it: nobody approved it in time."
   assert len(texts) == 2
 
@@ -141,3 +148,53 @@ def test_an_answer_after_an_allowed_hold_does_not_say_it_waits_on_the_owner():
                         "blocks": [card, {"type": "tool"}, {"type": "text", "content": "Sent."}]}]}
   reply = core.finished_reply(chat, 0, set())
   assert reply.text == "Sent." and not reply.asks_owner
+
+
+def test_generic_approval_does_not_repeat_the_private_card_title(tmp_path):
+  api, b = make(tmp_path)
+  thread = {"channel": "DANA", "thread_ts": "1.1", "chat_id": "chat-1"}
+  chat = held_chat(header=None, title="Grant permission for a private account?", body="Private details")
+  asyncio.run(b.tell_google_hold(thread, chat, core.google_hold(chat)))
+  [post] = api.posts()
+  assert "needs the Möbius owner's approval" in post["blocks"][0]["text"]
+  assert "https://m.example/shell/?chat=chat-1" in post["blocks"][0]["text"]
+  assert "private account" not in str(post) and "Private details" not in str(post)
+
+
+def test_finished_turn_with_owner_approval_links_without_exposing_card_content(tmp_path, monkeypatch):
+  monkeypatch.setattr(bridge, "POLL_SECONDS", 0.01)
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+
+  async def flow():
+    await b.on_event(ev(type="message", channel_type="im", user="UANA", text="Do the work",
+                        ts="7.0", channel="DANA"))
+    api.chats["chat-1"]["owner_requests"] = [
+      {"kind": "approval", "prompt": "Private approval content"}]
+    api.answer("chat-1", "Ready for review.")
+    await settle(b)
+
+  asyncio.run(flow())
+  [post] = api.posts()
+  assert "https://m.example/shell/?chat=chat-1" in post["blocks"][0]["text"]
+  assert "Private approval content" not in str(post)
+
+def test_rejected_post_does_not_consume_the_pending_approval(tmp_path, monkeypatch):
+  api, b = make(tmp_path)
+  thread = {"channel": "DANA", "thread_ts": "1.1", "chat_id": "chat-1"}
+  chat = held_chat(header=None)
+  send = b.slack
+  attempts = 0
+
+  async def slack(method, params=None, **kw):
+    nonlocal attempts
+    if method == "chat.postMessage":
+      attempts += 1
+      if attempts == 1:
+        raise bridge.SlackError("ratelimited")
+    return await send(method, params, **kw)
+
+  monkeypatch.setattr(b, "slack", slack)
+  for _ in range(3):
+    asyncio.run(b.tell_google_hold(thread, chat, core.google_hold(chat)))
+  assert attempts == 2 and len(api.posts()) == 1

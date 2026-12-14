@@ -949,17 +949,6 @@ def finished_reply(chat: dict, since_ms: int, posted: set[str]) -> Reply | None:
 # notice to say how the card ended.
 
 
-def _hold_question(block: dict) -> str | None:
-  """The question text of a Google "needs your OK" card, else None."""
-  questions = block.get("questions") or []
-  if block.get("type") != "question" or len(questions) != 1:
-    return None
-  q = questions[0] if isinstance(questions[0], dict) else {}
-  if not q.get("owner_only") or not str(q.get("header") or "").endswith("needs your OK"):
-    return None
-  return str(q.get("question") or "")
-
-
 GOOGLE_LABELS = {
   "send_message": "Send email", "reply": "Reply to email", "forward": "Forward email",
   "create_event": "Create meeting", "update_event": "Change meeting", "delete_event": "Delete meeting",
@@ -988,7 +977,7 @@ def _card(chat: dict, question_id: str) -> dict | None:
 
 
 def google_hold(chat: dict) -> dict | None:
-  """The Google "needs your OK" card the chat is waiting on, or None.
+  """The owner-only card blocking the chat, or None.
 
   {question_id, service, action, allow}: ``action`` is the held action's
   label ("" when the card doesn't name one we know), and ``allow`` lists the
@@ -998,15 +987,22 @@ def google_hold(chat: dict) -> dict | None:
   """
   open_id = chat.get("pending_question_id")
   block = _card(chat, open_id) if open_id else None
-  question = _hold_question(block) if block else None
-  if question is None:
+  questions = (block or {}).get("questions") or []
+  q = next((q for q in questions if isinstance(q, dict) and q.get("owner_only")), None)
+  if q is None:
     return None
-  q = block["questions"][0]
+  question = str(q.get("question") or "")
+  header = str(q.get("header") or "")
+  action = _held_action(question)
+  # Current connector cards have no header; only identify known Google tools
+  # from the title, never from the private content quoted below it.
+  service = header.removesuffix(" needs your OK") if header.endswith(" needs your OK") else ""
+  if not service and action:
+    service = "Google Calendar" if action.endswith("meeting") else "Gmail"
   allow = [str(o.get("label")) for o in q.get("options") or []
            if isinstance(o, dict) and o.get("label")
            and not str(o["label"]).lower().startswith(_REFUSAL)]
-  return {"question_id": open_id, "service": str(q["header"]).removesuffix(" needs your OK"),
-          "action": _held_action(question), "allow": allow}
+  return {"question_id": open_id, "service": service, "action": action, "allow": allow}
 
 
 def google_hold_answer(chat: dict, question_id: str) -> str | None:
@@ -1025,6 +1021,8 @@ def _what(hold: dict) -> str:
 
 def google_hold_text(hold: dict) -> str:
   """The thread's notice that Google is holding an action for the owner."""
+  if not hold["service"]:
+    return "⏸️ **This request needs the Möbius owner's approval.** Open the chat in Möbius to review it."
   press = " or ".join(f"**{label}**" for label in hold["allow"]) or "**Allow once**"
   return (f"⏸️ **{hold['service']} is holding {_what(hold)} until the Möbius owner approves it.** "
           "Nobody can approve it from Slack: Google takes the answer only from the owner in Möbius.\n\n"
@@ -1036,12 +1034,12 @@ def google_hold_closed_text(hold: dict, answer: str | None) -> str:
   """The notice once the card is closed: how it ended."""
   what, service = _what(hold), hold["service"]
   if answer is not None and answer in hold["allow"]:
-    return f"✅ **The Möbius owner allowed {what}** ({answer}), so {service} went ahead."
+    return f"✅ **The Möbius owner allowed {what}.**"
   if answer is not None and answer.lower().startswith(_REFUSAL):
-    return f"🚫 **The Möbius owner didn't allow {what}**, so {service} didn't do it."
-  if answer is not None:
-    return f"⌛ **Nobody approved {what} in time**, so {service} didn't do it."
-  return f"{service} is no longer holding {what}."
+    return f"🚫 **The Möbius owner didn't allow {what}**, so it wasn't done."
+  if answer == "No answer in time — nothing was done":
+    return f"⌛ **Nobody approved {what} in time**, so it wasn't done."
+  return f"{service or 'Möbius'} is no longer waiting for approval of {what}."
 
 
 # Streaming ------------------------------------------------------------------------
