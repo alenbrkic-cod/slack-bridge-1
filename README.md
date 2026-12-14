@@ -538,7 +538,20 @@ To drop a made app and start another, **Delete it and start over** on the card
 deletes it in Slack (see **Delete Slack app** below). Keys are asked for only
 after a button press (**Add Slack tokens**, **Add app-level token**, step
 1's **Allow**, or **Create in Slack** itself), never on opening the app, so the
-vault's window never covers the steps. After a failed key check the job waits 10 minutes before asking
+vault's window never covers the steps. When Create, Delete or the permissions
+check has to wait for the owner to allow `slack-config-token`, the card says
+so (and, as on the app's own page where Möbius draws no key window, to open
+Slack Bridge in Möbius, the only place an app's key request is answered) and reads the answer again every 2 seconds while the app is on
+screen. The checks then carry on by themselves, with no second press, and
+**Stop waiting** leaves the wait; three failed reads in a row end it with the
+reason. Create and Delete only wait: one OK wakes every Slack Bridge window
+waiting for it, and Slack makes a new app for every `apps.manifest.create`, so
+once the token is allowed the card says so and **Create in Slack** takes its
+own press (the vault's window also covers Delete's **Keep it**, so the
+confirmation asks for **Delete for good** again). A wait belongs to its press,
+so a card that went away (a Slack app connected meanwhile, or the window
+closed) sends nothing on a late OK, and a Create press shows an app another
+window already made instead of making a second one. After a failed key check the job waits 10 minutes before asking
 the vault again, unless the window saw every key allowed since: while a key
 waits on the owner the window re-asks every 5 seconds, and once all are
 allowed while the job reports `needs_keys` it writes `keys-allowed.json`

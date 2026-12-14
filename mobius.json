@@ -2,7 +2,7 @@
   "id": "slack-bridge",
   "package_id": "urn:uuid:7dbe64bc-e48d-4155-84c8-e7a86a8276ef",
   "name": "Slack Bridge",
-  "version": "0.27.1",
+  "version": "0.27.2",
   "description": "Use this Möbius from Slack: @mention or DM the bot and the agent answers in the thread.",
   "author": "alenbrkic-cod",
   "homepage": "https://github.com/mobius-agent/slack-bridge",

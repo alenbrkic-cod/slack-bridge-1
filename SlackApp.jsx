@@ -209,6 +209,39 @@ async function keyAsk(token, body) {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// Where the owner answers this app's key request: only Möbius's window over
+// the app, which the Möbius workspace draws. Settings › Keys answers agents'
+// requests, not an app's, and the app's own page draws no window.
+export const ANSWER_WHERE = 'in the window over this app (if no window shows, as on this app’s own page, open Slack Bridge in Möbius: the window shows there)'
+
+// Asks to borrow the configuration token and, while the owner answers
+// (pasting the token there if it's new), waits for that answer, so the button
+// they pressed carries on by itself. Asking again only reads the answer.
+// Resolves granted, denied or paused, or 'gone' once live() is false, also
+// when it turns false while a read is on its way: live() names the press
+// this wait belongs to, so a card that went away or a Stop waiting acts on
+// nothing. onWaiting runs once, when the owner has to answer first. Three
+// failed reads in a row throw, so the card says why and can be pressed again.
+export async function waitForConfigKey(token, request = CONFIG_REQUEST, { live = () => true, onWaiting } = {}) {
+  let status = await askForConfigKey(token, request)
+  if (!live()) return 'gone'
+  if (status === 'pending') onWaiting?.()
+  let failed = 0
+  while (status === 'pending') {
+    await pause(2000)
+    if (!live()) return 'gone'
+    if (window.mobius.visible === false) continue
+    try {
+      status = await askForConfigKey(token, request)
+      failed = 0
+    } catch {
+      if (++failed >= 3) throw new Problem('network', 'Möbius stopped answering while waiting for your OK on the Slack configuration token. Try again.')
+    }
+    if (!live()) return 'gone'
+  }
+  return status
+}
+
 // Slack rejected the configuration token: Möbius asks the owner, in a window
 // over this app, to paste a fresh one; the app never sees it. Resolves
 // 'saved' once pasted, 'declined' on Not now, 'gone' once live() is false,
@@ -251,8 +284,29 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
   const [manifest, setManifest] = useState(null)
   const [reinstall, setReinstall] = useState(false)
   const [stale, setStale] = useState('') // Slack's words, while the owner declined a fresh token
+  const [waiting, setWaiting] = useState(false) // a check waits for the owner's OK on the token
   const live = useRef(true)
+  const press = useRef(null) // the Check press a wait belongs to; Stop waiting clears it
+  // The bot a check and its plan were made for (index.jsx passes the signed-in
+  // key once Add to Slack signs in). A check or plan for another bot is
+  // dropped, with the app it found or remembered, so nothing it offers is
+  // sent to the wrong app.
+  const botNow = useRef(botKey)
+  botNow.current = botKey
+  const botSeen = useRef(botKey)
   useEffect(() => () => { live.current = false }, [])
+  useEffect(() => {
+    if (botSeen.current === botKey) return
+    botSeen.current = botKey
+    press.current = null
+    setWaiting(false); setPlan(null); setManifest(null); setAppId(''); setStale(''); setReinstall(false)
+    setPhase('idle'); setMessage('')
+  }, [botKey])
+
+  function stopWaiting() {
+    press.current = null
+    setWaiting(false); setPhase('idle'); setMessage('')
+  }
 
   // Slack rejected the configuration token: ask for a fresh one over this
   // window. True once it's pasted, so the caller tries again.
@@ -270,26 +324,40 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
   }, [token])
 
   const check = useCallback(async () => {
+    const mine = {}
+    press.current = mine
+    const bot = botKey
+    const current = () => live.current && press.current === mine && botNow.current === bot
     setPhase('checking'); setMessage('')
     try {
-      const status = await askForConfigKey(token)
+      const status = await waitForConfigKey(token, CONFIG_REQUEST, {
+        live: current,
+        onWaiting: () => { setWaiting(true); setMessage(`Allow Slack Bridge to use your Slack configuration token ${ANSWER_WHERE}. If you don’t have one, create it under “Your App Configuration Tokens” on api.slack.com/apps and paste it there. Checking carries on by itself.`) },
+      })
+      if (status === 'gone') return
+      setWaiting(false)
       if (status !== 'granted') {
         setPhase('needs-key')
         setMessage(status === 'denied'
           ? 'You declined Slack Bridge’s use of your Slack configuration token. Allow it in Settings › Keys › slack-config-token to edit the app from here.'
           : status === 'paused'
             ? 'Slack Bridge’s use of your Slack configuration token is paused. Switch it back on in Settings › Keys › slack-config-token.'
-            : 'Allow Slack Bridge to use your Slack configuration token in the dialog, then check again. If you don’t have one, create it under “Your App Configuration Tokens” on api.slack.com/apps and save it as slack-config-token.')
+            : 'Möbius couldn’t tell whether Slack Bridge may use your Slack configuration token. Check again.')
         return
       }
-      const id = appId || await findAppId(token, botKey)
+      setMessage('')
+      const id = appId || await findAppId(token, bot)
+      if (!current()) return
       setAppId(id)
       const exported = await slackCall(token, CONFIG_KEY, 'apps.manifest.export', { app_id: id })
+      if (!current()) return
       setManifest(exported.manifest)
       setPlan(planUpdate(exported.manifest, needs))
       setPhase('ready')
       try { await window.mobius.storage.set(SAVED, { appId: id, checkedAt: Date.now() }) } catch { /* only a hint */ }
     } catch (err) {
+      if (!current()) return
+      setWaiting(false)
       if (err.kind === 'stale-config') { if (await renewed(err.message)) check(); return }
       setPhase('error'); setMessage(err.message || 'Couldn’t check the Slack app.')
     }
@@ -306,10 +374,22 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
 
   async function save() {
     if (!plan?.next) return
+    const bot = botKey
+    const id = appId
     setPhase('saving'); setMessage('')
     try {
+      // The app checked must be the one the bridge's bot belongs to now: a
+      // remembered app id, or a check from before the bot changed, isn't proof.
+      const now = await findAppId(token, bot)
+      if (!live.current || botNow.current !== bot) return
+      if (now !== id) {
+        setPlan(null); setManifest(null); setAppId('')
+        setPhase('error')
+        setMessage('The bridge’s bot belongs to a different Slack app than the one checked, so nothing was changed. Check again.')
+        return
+      }
       const result = await slackCall(token, CONFIG_KEY, 'apps.manifest.update', {
-        app_id: appId, manifest: JSON.stringify(plan.next),
+        app_id: id, manifest: JSON.stringify(plan.next),
       })
       setReinstall(!!result.permissions_updated)
       setManifest(plan.next)
@@ -410,8 +490,9 @@ export function SlackApp({ token, needs, botReady, botKey = BOT_KEY }) {
             </button>
           )}
           <button type="button" className={(plan?.next && phase !== 'saved') || stale ? 'sb-btn quiet' : 'sb-btn'} onClick={check} disabled={busy}>
-            <Reload width={18} height={18} />{phase === 'checking' ? 'Checking…' : plan ? 'Check again' : 'Check Slack app'}
+            <Reload width={18} height={18} />{waiting ? 'Waiting for your OK…' : phase === 'checking' ? 'Checking…' : plan ? 'Check again' : 'Check Slack app'}
           </button>
+          {waiting && <button type="button" className="sb-btn quiet" onClick={stopWaiting}>Stop waiting</button>}
         </div>
         <p className="sba-hint">Slack’s configuration tokens last 12 hours. When one runs out, Möbius asks you for a fresh one in a window over this app.</p>
         </>
@@ -1160,7 +1241,7 @@ const DEFINITE = new Set(['slack', 'stale-config', 'vault', 'signin'])
 // setup: an app made here that the bridge never connected with, so deleting
 // it leaves no note for Home and doesn't say the bridge disconnects.
 export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = false, label = 'Delete Slack app', setup = false }) {
-  const [phase, setPhase] = useState('idle') // idle | finding | confirm | deleting | renewing | needs-key | asking | cleaning | owed | error | done
+  const [phase, setPhase] = useState('idle') // idle | finding | confirm | deleting | renewing | allowing | needs-key | asking | cleaning | owed | error | done
   const [message, setMessage] = useState('')
   const [stale, setStale] = useState('') // Slack's words, while the owner declined a fresh token
   const [owed, setOwed] = useState(null) // this delete's operation, while it asks the owner or owes a cleanup
@@ -1182,7 +1263,7 @@ export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = fal
   const name = nameOf(target || (app?.id ? { appId: app.id, name: app.name } : null))
   const Name = `${name[0].toUpperCase()}${name.slice(1)}`
   const canFind = !!app?.id || !!botReady
-  const busy = phase === 'deleting' || phase === 'renewing'
+  const busy = phase === 'deleting' || phase === 'renewing' || phase === 'allowing'
   const wanted = (attempt) => live.current && !!attempt && intent.current === attempt
 
   // Pin the app before asking: a known app, or the one the bot key names now.
@@ -1239,17 +1320,29 @@ export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = fal
     setPhase('deleting'); setMessage(''); setStale('')
     let journal = null
     try {
-      const status = await askForConfigKey(token, DELETE_REQUEST)
-      if (!wanted(attempt)) return
+      let waited = false
+      const status = await waitForConfigKey(token, DELETE_REQUEST, {
+        live: () => wanted(attempt),
+        onWaiting: () => { waited = true; setPhase('allowing'); setMessage(`Allow Slack Bridge to use your Slack configuration token ${ANSWER_WHERE}, pasting a fresh one there if asked. Then press Delete for good, or Keep it.`) },
+      })
+      if (status === 'gone' || !wanted(attempt)) return
+      // Möbius's window covers Keep it while it asks, so an OK given there
+      // only allows the token: deleting still takes its own press here.
+      if (status === 'granted' && waited) {
+        setPhase('confirm')
+        setMessage(`Slack Bridge may use your Slack configuration token now. Press Delete for good to delete ${name}, or Keep it.`)
+        return
+      }
       if (status !== 'granted') {
         setPhase('needs-key')
         setMessage(status === 'denied'
           ? `You declined Slack Bridge’s use of your Slack configuration token for deleting. Allow it in Settings › Keys › ${CONFIG_KEY}, then try again.`
           : status === 'paused'
             ? `Slack Bridge’s use of your Slack configuration token is paused. Switch it back on in Settings › Keys › ${CONFIG_KEY}.`
-            : 'Allow Slack Bridge to use your Slack configuration token in the dialog (paste a fresh one there if asked), then press Delete again.')
+            : 'Möbius couldn’t tell whether Slack Bridge may use your Slack configuration token. Press Delete again.')
         return
       }
+      setPhase('deleting'); setMessage('')
       const id = attempt.appId
       // The app the confirmation named must still be the one here.
       if (attempt.viaKey) {
@@ -1391,7 +1484,7 @@ export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = fal
   }
 
   if (!canFind) return null
-  const confirming = phase === 'confirm' || phase === 'deleting' || phase === 'renewing'
+  const confirming = phase === 'confirm' || phase === 'deleting' || phase === 'renewing' || phase === 'allowing'
 
   return (
     <>
@@ -1425,7 +1518,7 @@ export function DeleteApp({ token, app, botKey, botReady, onDeleted, small = fal
           </ul>
           <div className="sb-actions">
             <button type="button" className="sb-btn danger" onClick={() => remove()} disabled={busy}>
-              <Trash width={16} height={16} aria-hidden="true" />{phase === 'deleting' ? 'Deleting…' : phase === 'renewing' ? 'Waiting for a token…' : 'Delete for good'}
+              <Trash width={16} height={16} aria-hidden="true" />{phase === 'deleting' ? 'Deleting…' : phase === 'renewing' ? 'Waiting for a token…' : phase === 'allowing' ? 'Waiting for your OK…' : 'Delete for good'}
             </button>
             <button type="button" className="sb-btn quiet" onClick={cancel} disabled={phase === 'deleting'}>Keep it</button>
           </div>
