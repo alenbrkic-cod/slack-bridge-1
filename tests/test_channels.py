@@ -488,6 +488,32 @@ def test_switching_a_channel_off_during_a_look_posts_no_offer(tmp_path):
   assert b.watch_state("CDEV")["last"]["outcome"] == "offer dropped"
 
 
+def test_quiet_during_a_look_drops_the_offer_and_ticket_only_in_that_thread(tmp_path):
+  api, b = bridge_with(tmp_path, owner={"watched": ["CDEV"]})
+  api.access = {"allowed": [ANA], "blocked": []}
+  b.bot_user = BOT
+
+  def ticket(ts):
+    item = {"reply_to": ts, "title": f"Follow up on {ts}", "details": "Make the app work."}
+    return f"```mobius-ticket\n{json.dumps(item)}\n```"
+
+  async def flow():
+    await b.tick_watch()
+    await b.on_event(plain("95.0", thread_ts="94.0"))
+    await b.on_event(plain("97.0", thread_ts="96.0"))
+    await b.tick_watch(now=time.time() + core.WATCH_SETTLE_SECONDS + 100)
+    await asyncio.sleep(0.05)
+    await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> quiet",
+                        ts="98.0", thread_ts="94.0", channel="CDEV"))
+    api.answer("chat-1", "\n\n".join([offer(), ticket("95.0"), ticket("97.0")]))
+    await asyncio.wait_for(b.look_tasks["CDEV"], 3)
+
+  asyncio.run(flow())
+  [post] = api.posts()
+  assert post["thread_ts"] == "96.0" and "Follow up on 97.0" in post["text"]
+  assert b.watch_state("CDEV")["last"]["detail"] == "this thread is quiet"
+
+
 def test_switching_a_channel_off_cancels_a_look_under_way(tmp_path):
   owner = {"watched": ["CDEV"]}
   api, b = bridge_with(tmp_path, owner=owner)

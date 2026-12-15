@@ -829,6 +829,20 @@ def clean_text(text: str, bot_user: str, names: dict[str, str]) -> str:
   return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
+def thread_command(msg: Incoming, bot_user: str) -> str:
+  """Only an instruction addressed to this bot can change a channel thread."""
+  if msg.is_dm or not msg.mentioned:
+    return ""
+  text = clean_text(msg.text, bot_user, {}).lower().rstrip(".!")
+  if text == "resume replies":
+    return "resume"
+  if text == "quiet" or re.fullmatch(
+    r"stop replying(?: and suggesting)? in this thread(?: unless [^\n]+)?", text,
+  ):
+    return "quiet"
+  return ""
+
+
 def review_lesson(text: str) -> str | None:
   """A deliberate proposal; discussion, quotes and ordinary messages stay chat."""
   match = re.fullmatch(r"teach[ \t]+review[ \t]+bot(?:[ \t]*:([\s\S]*))?", text, re.I)

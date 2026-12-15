@@ -12,6 +12,7 @@ vault borrow, and the WebSocket address Slack returns needs no token.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -61,6 +62,7 @@ HEARTBEAT_SECONDS = 60
 SETUP_POLL_SECONDS = 20         # how often a run checks the window's Slack setup for a change
 ACCESS_FILE = "access.json"      # {"allowed": [...], "blocked": [...]}, written only by the window
 REQUESTS_FILE = "requests.json"  # people who asked, written only by this job
+THREAD_REPLIES_OWNER_FILE = "thread-replies-owner.json"  # {"require_mention": bool}, written by Settings
 TEAM_RESET_FILE = "team-reset.json"  # {"at": ms}: the window deleted a Slack app (reset_team)
 REQUEST_RENOTIFY_SECONDS = 24 * 3600
 WAITING_REACTION = "hourglass_flowing_sand"  # on a message whose sender awaits access
@@ -549,6 +551,32 @@ class State:
   @property
   def threads(self) -> dict:
     return self.data["threads"]
+
+  def _quiet_marker(self, channel: str, thread_ts: str) -> Path:
+    # One marker per Slack thread, shared by every access-level chat. A local
+    # operator can quiet an existing thread without racing a state snapshot.
+    key = hashlib.sha256(f"{channel}:{thread_ts}".encode()).hexdigest()
+    return self.path.parent / "quiet-threads" / key
+
+  def thread_is_quiet(self, channel: str, thread_ts: str) -> bool:
+    return self._quiet_marker(channel, thread_ts).is_file()
+
+  def _reply_override(self, channel: str, thread_ts: str) -> Path:
+    return self._quiet_marker(channel, thread_ts).with_suffix(".replies")
+
+  def thread_replies_enabled(self, channel: str, thread_ts: str) -> bool:
+    return self._reply_override(channel, thread_ts).is_file()
+
+  def set_thread_quiet(self, channel: str, thread_ts: str, quiet: bool) -> None:
+    marker = self._quiet_marker(channel, thread_ts)
+    if quiet:
+      marker.parent.mkdir(exist_ok=True)
+      marker.touch()
+      self._reply_override(channel, thread_ts).unlink(missing_ok=True)
+    else:
+      marker.parent.mkdir(exist_ok=True)
+      self._reply_override(channel, thread_ts).touch()
+      marker.unlink(missing_ok=True)
 
   def seen(self, key: str) -> bool:
     if key in self.data["seen"]:
@@ -1256,16 +1284,31 @@ class Bridge:
 
   # Events ---------------------------------------------------------------------
 
+  async def channel_replies_require_mention(self) -> bool:
+    try:
+      settings = await asyncio.to_thread(
+        self.api.json, "GET", f"/api/storage/apps/{self.api.app_id}/{THREAD_REPLIES_OWNER_FILE}")
+      return not isinstance(settings, dict) or settings.get("require_mention") is not False
+    except (OSError, RuntimeError, ValueError):
+      return True  # missing/unavailable settings must not start unsolicited replies
+
   async def on_event(self, payload: dict) -> None:
     msg = core.parse_event(payload, self.bot_user)
     if msg is None:
       return
     if self.state.seen(f"{msg.channel}:{msg.ts}"):
       return  # Slack retried, or delivered the same message twice
+    if not msg.mentioned and self.state.thread_is_quiet(msg.channel, msg.thread_ts):
+      return
     known = core.thread_is_known(self.state.threads, msg.scope) or msg.scope in self.state.data["offered"]
     if not core.wants_turn(msg, known):
       if not msg.is_dm and msg.thread_ts != msg.ts and msg.channel in self.watched():
         await self.collect(msg)  # a thread reply: history reading only sees top-level messages
+      return
+    require_mention = (
+      not msg.is_dm and not msg.mentioned and await self.channel_replies_require_mention()
+    )
+    if require_mention and not self.state.thread_replies_enabled(msg.channel, msg.thread_ts):
       return
     user = await self.user(msg.user)
     policy = await self.policy(msg, user)
@@ -1284,9 +1327,52 @@ class Bridge:
       self.state.log(user=msg.user, name=core.display_name(user), where=where,
                      outcome="refused", detail=access.reason or "bot or deactivated user")
       self.state.save()
-      if access.reason == CHECK_FAILED:  # a fault, not a decision: say so
+      if access.reason == CHECK_FAILED and (msg.mentioned or not self.state.thread_is_quiet(
+        msg.channel, msg.thread_ts,
+      )):  # a fault, not a decision: say so unless the thread is quiet
         await self.post(msg.channel, msg.thread_ts, CHECK_FAILED)
       return
+    # The routing decision and forwarding are ordered against quiet/resume,
+    # even when different senders get different chats for this thread.
+    route_lock = self.locks.setdefault(f"route:{msg.channel}:{msg.thread_ts}", asyncio.Lock())
+    async with route_lock:
+      command = core.thread_command(msg, self.bot_user)
+      if command:
+        policy = await self.policy(msg, user)
+        if policy.access.allowed and not policy.problem:
+          await self.set_thread_quiet(msg.channel, msg.thread_ts, command == "quiet")
+      elif msg.mentioned or (
+        not self.state.thread_is_quiet(msg.channel, msg.thread_ts)
+        and (not require_mention or self.state.thread_replies_enabled(msg.channel, msg.thread_ts))
+      ):
+        await self.route(msg, user, policy)
+
+  async def set_thread_quiet(self, channel: str, thread_ts: str, quiet: bool) -> None:
+    self.state.set_thread_quiet(channel, thread_ts, quiet)
+    if not quiet:
+      return
+    watch = self.state.data["watch"].get(channel)
+    if watch:
+      watch["buffer"] = [m for m in watch.get("buffer", [])
+                         if (m.get("thread_ts") or m["ts"]) != thread_ts]
+    # Stop delivering replies already owed before the quiet command. Their
+    # Möbius chats still exist; an explicit new Slack request can reuse them.
+    scopes = [key for key, thread in self.state.threads.items()
+              if thread["channel"] == channel and thread["thread_ts"] == thread_ts and thread.get("watching")]
+    watchers = []
+    for key in scopes:
+      thread = self.state.threads[key]
+      thread.update(watching=False, directed_reply=False)
+      if watcher := self.watchers.get(key):
+        watcher.cancel()
+        watchers.append(watcher)
+    self.state.save()
+    if watchers:
+      await asyncio.gather(*watchers, return_exceptions=True)
+    for key in scopes:
+      await self.finish(key, "")
+
+  async def route(self, msg: core.Incoming, user: dict, policy: Policy) -> None:
     # The chat (and so its level and integrations) is chosen from one current
     # decision; forward makes that decision again just before it sends, and a
     # change while it waited decides again here.
@@ -1465,6 +1551,7 @@ class Bridge:
       thread["since"] = since  # a follow-up joins the answer already owed
       thread["watch_started"] = time.time()
     thread["watching"] = True
+    thread["directed_reply"] = msg.mentioned and self.state.thread_is_quiet(msg.channel, msg.thread_ts)
     self.state.log(user=msg.user, name=core.display_name(user), where=where,
                    chat_id=thread["chat_id"], outcome="sent", level=level)
     self.state.save()
@@ -1521,6 +1608,9 @@ class Bridge:
     while time.time() - started < GIVE_UP_SECONDS:
       # Read more often while the agent is writing, so the thread streams.
       await asyncio.sleep(min(POLL_SECONDS, STREAM_POLL_SECONDS) if running else POLL_SECONDS)
+      if not thread.get("directed_reply") and self.state.thread_is_quiet(thread["channel"], thread["thread_ts"]):
+        await self.finish(scope, "")
+        return
       try:
         chat = await asyncio.to_thread(self.api.read_chat, chat_id)
         running = bool(chat.get("running"))
@@ -1550,7 +1640,9 @@ class Bridge:
         self.state.log(where=thread["channel"], chat_id=chat_id, outcome="approval notice failed",
                        detail=type(exc).__name__)
       if hold or not idle:
-        if running:
+        # A queued @mention in a quiet thread must not stream an older turn
+        # that was already running when the person asked for quiet.
+        if running and not self.state.thread_is_quiet(thread["channel"], thread["thread_ts"]):
           await self.stream(thread, chat)
         continue
       posted = set(thread.get("posted") or [])
@@ -1631,6 +1723,7 @@ class Bridge:
       await self.react(False, thread["channel"], item["ts"])
     thread["pending"] = []
     thread["watching"] = False
+    thread.pop("directed_reply", None)
     self.state.save()
 
   def resume(self) -> None:
@@ -2861,7 +2954,7 @@ class Bridge:
     """Keep a thread reply in a watched channel for the next look."""
     got = await self.readable([{"ts": msg.ts, "thread_ts": msg.thread_ts, "user": msg.user,
                                 "text": msg.text[:core.CONTEXT_MESSAGE_CHARS * 2]}], await self.access())
-    if got:
+    if got and not self.state.thread_is_quiet(msg.channel, msg.thread_ts):
       w = self.watch_state(msg.channel)
       w["buffer"] = core.merge_waiting(w["buffer"], got)
       self.state.save()
@@ -2892,6 +2985,7 @@ class Bridge:
     w["read_from"] = newest
     if fresh:
       kept = await self.readable(fresh, await self.access())
+      kept = [m for m in kept if not self.state.thread_is_quiet(channel, m.get("thread_ts") or m["ts"])]
       if kept:
         w["buffer"] = core.merge_waiting(w["buffer"], kept)
         changed = True
@@ -3218,6 +3312,8 @@ class Bridge:
         record["outcome"] = "offer held back (daily limit)"
       elif not await self.still_watched(channel):
         record.update(outcome="offer dropped", detail="reading along was switched off")
+      elif self.state.thread_is_quiet(channel, threads[offer[0]]):
+        record.update(outcome="offer dropped", detail="this thread is quiet")
       else:
         thread_ts = threads[offer[0]]
         await self.post(channel, thread_ts, offer[1] + core.OFFER_FOOTER)
@@ -3286,6 +3382,8 @@ class Bridge:
               "message_ts": t["reply_to"], "message_user": m.get("user") or ""}
       item["scope"] = f"ticket:{item['id']}"
       thread = {"channel": channel, "thread_ts": item["thread_ts"], "where": where}
+      if self.state.thread_is_quiet(channel, item["thread_ts"]):
+        continue
       await self.post_cards(thread, [(core.SUGGESTION, item)])
       if not item.get("card"):
         continue

@@ -2,7 +2,17 @@
 
 Use your Möbius from Slack. @mention the bot in a channel or send it a direct
 message. The Möbius agent works on your server and answers in the Slack thread.
-Replies in that thread continue the same conversation.
+By default, @mention the bot again for each reply in a channel thread, even
+in an existing conversation. DMs do not require mentions. The owner can change
+this default in Slack Bridge Settings → Channel thread replies. When automatic
+replies are enabled, a reply to a scheduled post starts a normal Slack chat
+at the replier's access level; it does not reopen the chat that wrote the post.
+
+To quiet one channel thread, write **@Möbius quiet** in it. The bot stops
+following ordinary replies and Read along stops offering help or suggesting
+tickets there. You can still @mention the bot for a one-off answer.
+**@Möbius resume replies** enables automatic follow-ups in that thread. The quiet
+setting survives a reconnect and leaves other threads alone.
 
 ## How it works
 

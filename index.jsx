@@ -329,6 +329,56 @@ function useChatList() {
   return { choices, busy, error, reload, set }
 }
 
+function ThreadReplies() {
+  const file = 'thread-replies-owner.json'
+  const [requireMention, setRequireMention] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let active = true
+    window.mobius.storage.get(file).then((saved) => {
+      if (active) setRequireMention(saved?.require_mention !== false)
+    }).catch(() => {
+      if (active) setError('Couldn’t load this setting. Reopen Settings to try again.')
+    })
+    return () => { active = false }
+  }, [])
+
+  async function toggle() {
+    setBusy(true)
+    setError('')
+    try {
+      await window.mobius.storage.set(file, { require_mention: !requireMention })
+      setRequireMention(!requireMention)
+    } catch {
+      setError('Couldn’t save that change. Try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="sb-card">
+      <h2>Channel thread replies</h2>
+      <div className="sb-row">
+        <div className="sb-row-main">
+          <div className="sb-row-title" id="sb-require-mention">Require an @mention for each reply</div>
+          <div className="sb-row-hint" id="sb-require-mention-hint">
+            Applies to existing and new channel threads. Use @Möbius resume replies to opt in to
+            automatic replies in one thread. DMs and Read along are unchanged.
+          </div>
+        </div>
+        <button type="button" role="switch" className="sbp-toggle" aria-checked={requireMention === true}
+          aria-labelledby="sb-require-mention" aria-describedby="sb-require-mention-hint"
+          disabled={busy || requireMention === null} onClick={toggle}>
+          <span className="track"><span className="knob" /></span>
+        </button>
+      </div>
+      {error && <p className="sb-note" role="alert">{error}</p>}
+    </section>
+  )
+}
+
 function ChatList({ state }) {
   const { choices, busy, error, set } = state
   return (
@@ -1007,6 +1057,7 @@ export default function App({ token, appId }) {
             </p>
           </section>
 
+          <ThreadReplies />
           <ChatList state={chatList} />
 
           <section className="sb-card">
