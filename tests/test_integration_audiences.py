@@ -97,6 +97,7 @@ def test_someone_chosen_keeps_the_thread_chat_with_every_integration(tmp_path):
 
 def test_keeping_gmail_from_someone_moves_their_thread_to_a_new_chat(tmp_path):
   api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}
   b.bot_user = BOT
   api.access = {"allowed": [ANA], "blocked": []}
   serve(api, None)  # never chosen

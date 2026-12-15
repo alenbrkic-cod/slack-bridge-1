@@ -78,8 +78,8 @@ class FakeApi:
       return {"ok": True, "url": self.ws_url}
     return {"ok": True}
 
-  # Existing feature tests exercise the supported automatic-replies setting.
-  thread_reply_settings = {"require_mention": False}
+  # No owner setting is saved by default.
+  thread_reply_settings = None
 
   def json(self, method, path, body=None):
     if method == "GET" and path.endswith("/" + bridge.THREAD_REPLIES_OWNER_FILE):
@@ -213,6 +213,7 @@ def test_reply_is_the_text_after_the_last_tool_step():
 
 def test_quiet_stops_owed_replies_and_survives_reconnect_but_allows_mentions(tmp_path):
   api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}
   b.bot_user = BOT
 
   def event(ts, text, *, root="1.0", mention=False):
@@ -525,6 +526,7 @@ def test_dm_starts_a_chat_and_the_answer_lands_in_the_thread(tmp_path):
 
 def test_thread_reply_continues_the_same_chat_without_a_mention(tmp_path):
   api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}
   b.bot_user = BOT
 
   async def flow():
@@ -828,6 +830,7 @@ def test_review_teaching_requires_explicit_wording(text, expected):
 
 def test_review_lesson_uses_same_thread_and_does_not_start_an_agent(tmp_path, monkeypatch):
   api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}
   b.bot_user = BOT
   original = api.request
   def request(method, path, body=None, **kwargs):
@@ -1191,6 +1194,7 @@ def test_chat_usage_reads_through_the_participant_session(monkeypatch):
 
 def test_channel_mentions_are_required_in_existing_and_new_threads_unless_resumed(tmp_path):
   api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}
   b.bot_user = BOT
 
   def message(ts, body, root="1.0", *, direct=False, mention=False):

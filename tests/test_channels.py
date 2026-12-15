@@ -129,6 +129,7 @@ def test_only_people_who_may_use_the_bot_reach_a_new_chats_background(tmp_path):
 
 def test_a_follow_up_in_the_same_chat_carries_no_second_background(tmp_path):
   api, b = bridge_with(tmp_path, history=[{"ts": "40.0", "user": "UBEN", "text": "context"}])
+  api.thread_reply_settings = {"require_mention": False}
 
   async def flow():
     await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> hi", ts="60.0", channel="CDEV"))
@@ -424,8 +425,9 @@ def offer(ts="95.0", text="The build cache was purged this morning; [status page
   return f"```mobius-offer\n{json.dumps({'reply_to': ts, 'text': text})}\n```"
 
 
-def test_an_offer_goes_into_the_messages_thread_and_replies_there_continue(tmp_path):
+def test_an_offer_goes_into_the_messages_thread_and_plain_replies_continue_when_enabled(tmp_path):
   api, b = look(tmp_path, "Worth mentioning.\n\n" + offer())
+  api.thread_reply_settings = {"require_mention": False}
   [post] = [p for m, p in api.calls if m == "chat.postMessage"]
   assert post["thread_ts"] == "94.0" and "build cache was purged" in json.dumps(post)
   assert "Worth mentioning" not in json.dumps(post)
@@ -663,6 +665,7 @@ def test_only_someone_new_to_a_thread_is_named_in_their_message(tmp_path):
   # Who started the chat is in its standing instructions; a follow-up from
   # them is just their words, and only a different person is introduced.
   api, b = bridge_with(tmp_path, access=[ANA, BEN])
+  api.thread_reply_settings = {"require_mention": False}
 
   async def flow():
     await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> deploy status?", ts="7.0", channel="CDEV"))

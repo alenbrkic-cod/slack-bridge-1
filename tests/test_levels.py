@@ -74,6 +74,7 @@ def test_a_full_person_keeps_the_bridges_own_access(tmp_path):
 
 def test_narrowing_someone_moves_their_thread_to_a_new_limited_chat(tmp_path):
   api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}
   b.bot_user = BOT
   api.access = {"allowed": [{**ANA, "level": "full"}], "blocked": []}
 
