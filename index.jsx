@@ -365,7 +365,8 @@ function ThreadReplies() {
           <div className="sb-row-title" id="sb-require-mention">Require an @mention for each reply</div>
           <div className="sb-row-hint" id="sb-require-mention-hint">
             Applies to existing and new channel threads. Use @Möbius resume replies to opt in to
-            automatic replies in one thread. DMs and Read along are unchanged.
+            automatic replies in one thread. Read along can still offer help; @mention the bot to accept.
+            DMs are unchanged.
           </div>
         </div>
         <button type="button" role="switch" className="sbp-toggle" aria-checked={requireMention === true}

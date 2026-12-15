@@ -441,6 +441,29 @@ def test_an_offer_goes_into_the_messages_thread_and_plain_replies_continue_when_
   assert len(starts(api)) == 2   # a normal chat for Ana, in that thread
 
 
+def test_an_offer_invites_a_mention_and_each_default_reply_needs_its_own(tmp_path):
+  api, b = look(tmp_path, review_offer(), review_bot=True)
+  [post] = api.posts()
+  assert post["thread_ts"] == "94.0"
+  assert "@mention me in this thread to continue" in post["blocks"][0]["text"]
+  assert "replying in this thread to say yes" not in starts(api)[0]["system_prompt"]
+
+  async def reply():
+    await b.on_event(plain("96.0", thread_ts="94.0", text="yes please"))
+    assert len(starts(api)) == 1
+    await b.on_event(ev(type="app_mention", user="UANA", channel="CDEV",
+                        ts="97.0", thread_ts="94.0", text=f"<@{BOT}> yes please"))
+    assert len(starts(api)) == 2
+    await b.on_event(plain("98.0", thread_ts="94.0", text="also check the docs"))
+    assert not any(path == "/api/chats/chat-2/messages" for _, path, _ in api.mobius)
+    await b.on_event(ev(type="app_mention", user="UANA", channel="CDEV",
+                        ts="99.0", thread_ts="94.0", text=f"<@{BOT}> also check the docs"))
+    [follow_up] = [body for _, path, body in api.mobius if path == "/api/chats/chat-2/messages"]
+    assert follow_up["content"] == "also check the docs"
+
+  asyncio.run(reply())
+
+
 def test_offers_stop_at_the_daily_limit(tmp_path):
   api, b = look(tmp_path, offer(), offers=core.MAX_OFFERS_PER_DAY)
   assert not any(m == "chat.postMessage" for m, _ in api.calls)

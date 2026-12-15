@@ -7,6 +7,9 @@ in an existing conversation. DMs do not require mentions. The owner can change
 this default in Slack Bridge Settings → Channel thread replies. When automatic
 replies are enabled, a reply to a scheduled post starts a normal Slack chat
 at the replier's access level; it does not reopen the chat that wrote the post.
+Read along can still post its own offers in watched channels. To take up an
+offer of help or a PR review, @mention the bot in that thread. A mention
+does not turn on automatic replies for later messages.
 
 To quiet one channel thread, write **@Möbius quiet** in it. The bot stops
 following ordinary replies and Read along stops offering help or suggesting
