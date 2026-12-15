@@ -2,7 +2,25 @@
 
 Use your Möbius from Slack. @mention the bot in a channel or send it a direct
 message. The Möbius agent works on your server and answers in the Slack thread.
-Replies in that thread continue the same conversation.
+By default, @mention the bot again for each reply in a channel thread, even
+in an existing conversation. DMs do not require mentions. The owner can change
+this default in Slack Bridge Settings → Channel thread replies. When automatic
+replies are enabled, a reply to a scheduled post starts a normal Slack chat
+at the replier's access level; it does not reopen the chat that wrote the post.
+Read along can still post its own offers in watched channels. To take up an
+offer of help or a PR review, @mention the bot in that thread. A mention
+does not turn on automatic replies for later messages.
+
+To quiet one channel thread, write **@Möbius quiet** in it. The bot stops
+following ordinary replies and Read along stops offering help or suggesting
+tickets there. You can still @mention the bot for a one-off answer.
+**@Möbius resume replies** enables automatic follow-ups in that thread. The quiet
+setting survives a reconnect and leaves other threads alone.
+
+The bot also recognizes **@Möbius stop replying in this thread** as an alias
+for quiet, including “stop replying and suggesting in this thread.” An optional
+“unless …” ending does not configure an exception; a new @mention still asks
+for a one-off answer.
 
 ## How it works
 
@@ -104,8 +122,8 @@ their locked-down environment that chat's outbox as its only writable folder.
   installed, it also offers a Review Bot review of an open pull request
   someone links (a draft counts), once per pull request per channel and at
   most 3 review offers per channel a day, on top of the other offers; a
-  merged or closed one gets nothing. Replies in that thread
-  continue as a normal chat at the replier's level. Switching a channel off
+  merged or closed one gets nothing. @mention the bot in the offer's thread
+  to continue as a normal chat at the replier's level. Switching a channel off
   forgets what was waiting and stops a look already under way: its offer is
   never posted.
 

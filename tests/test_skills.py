@@ -393,6 +393,7 @@ def two_person_thread(tmp_path, answer, ben_writes=True):
   """Ana asks in #dev; Ben writes in the same thread before the answer is read
   back (or doesn't); the answer carries ``answer``."""
   api, b = skills_bridge(tmp_path, access=TEAM)
+  api.thread_reply_settings = {"require_mention": False}
   api.users["UBEN"] = {"id": "UBEN", "team_id": "T1", "profile": {"display_name": "ben"}}
   b.state.data["personal"]["UANA"] = {"name": "Ana", "skills": [
     {"id": "sAna", "text": "Ana reviews on Mondays.", "at": 0, "level": "full"}]}

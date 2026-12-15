@@ -78,7 +78,9 @@ activity and thinking are not posted.
 - Never put secrets, tokens, passwords, keys or private owner data in a reply.
 - Slack users cannot see or answer Möbius cards (questions, approvals, restarts, \
 secure input). When you need a decision from the person asking, ask it in your \
-reply text and end the turn: their reply in the thread continues this chat. \
+reply text and end the turn. In a direct message, they can reply normally. \
+In a channel thread, explicitly ask them to @mention the bot with their answer \
+so it reaches this chat even when automatic replies are off. \
 Use a card only for something that genuinely needs the owner's own approval; \
 Slack is told the turn is waiting for the owner in Möbius.
 - Whenever you leave a Möbius card for the owner (a restart, an approval, \
@@ -827,6 +829,20 @@ def clean_text(text: str, bot_user: str, names: dict[str, str]) -> str:
   cleaned = _MENTION.sub(replace, text)
   cleaned = cleaned.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
   return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def thread_command(msg: Incoming, bot_user: str) -> str:
+  """Only an instruction addressed to this bot can change a channel thread."""
+  if msg.is_dm or not msg.mentioned:
+    return ""
+  text = clean_text(msg.text, bot_user, {}).lower().rstrip(".!")
+  if text == "resume replies":
+    return "resume"
+  if text == "quiet" or re.fullmatch(
+    r"stop replying(?: and suggesting)? in this thread(?: unless [^\n]+)?", text,
+  ):
+    return "quiet"
+  return ""
 
 
 def review_lesson(text: str) -> str | None:
@@ -2228,7 +2244,7 @@ MAX_TICKETS_PER_DAY = 10
 NOTHING = "NOTHING"
 _TICKET_FENCE = re.compile(r"```[ \t]*mobius-ticket[ \t]*\n([\s\S]*?)```", re.I)
 _OFFER_FENCE = re.compile(r"```[ \t]*mobius-offer[ \t]*\n([\s\S]*?)```", re.I)
-OFFER_FOOTER = "\n\n_I'm watching this channel to help where I can. Reply in this thread to continue._"
+OFFER_FOOTER = "\n\n_I'm watching this channel to help where I can. Please @mention me in this thread to continue._"
 
 WATCH_RULES_PROMPT = """\
 You quietly follow a Slack channel for the Möbius owner's Slack Bridge, which \
@@ -2260,6 +2276,9 @@ by its ts:
 ```mobius-offer
 {{"reply_to": "<ts>", "text": "Short, friendly Markdown: what you found or can do."}}
 ```
+
+The bridge adds instructions for how to reply. In the offer text, say what \
+you found or can do; do not tell people how to reply.
 
 Action items: when a message holds a clear action item (a task someone \
 takes on or asks for, a bug to fix, a follow-up, a deadline, a decision that \
@@ -2294,8 +2313,8 @@ it is one), nobody in the messages has already asked for or offered a review \
 of it, and it isn't listed below the messages as already offered, offer a \
 review: reply to that message with the PR's title and author, one line on \
 what it changes (plus its size or failing checks when the page shows them), \
-and ask whether they'd like Review Bot to review it, replying in this thread \
-to say yes, and add "pr": "owner/repo#number" to that offer's block \
+and ask whether they'd like Review Bot to review it. Add \
+"pr": "owner/repo#number" to that offer's block \
 (below). Say nothing \
 for a merged or closed PR. If its page can't be opened (a private \
 repository), still offer, with what the message says, and say you couldn't \

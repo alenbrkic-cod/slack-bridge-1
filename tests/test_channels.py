@@ -129,6 +129,7 @@ def test_only_people_who_may_use_the_bot_reach_a_new_chats_background(tmp_path):
 
 def test_a_follow_up_in_the_same_chat_carries_no_second_background(tmp_path):
   api, b = bridge_with(tmp_path, history=[{"ts": "40.0", "user": "UBEN", "text": "context"}])
+  api.thread_reply_settings = {"require_mention": False}
 
   async def flow():
     await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> hi", ts="60.0", channel="CDEV"))
@@ -424,8 +425,9 @@ def offer(ts="95.0", text="The build cache was purged this morning; [status page
   return f"```mobius-offer\n{json.dumps({'reply_to': ts, 'text': text})}\n```"
 
 
-def test_an_offer_goes_into_the_messages_thread_and_replies_there_continue(tmp_path):
+def test_an_offer_goes_into_the_messages_thread_and_plain_replies_continue_when_enabled(tmp_path):
   api, b = look(tmp_path, "Worth mentioning.\n\n" + offer())
+  api.thread_reply_settings = {"require_mention": False}
   [post] = [p for m, p in api.calls if m == "chat.postMessage"]
   assert post["thread_ts"] == "94.0" and "build cache was purged" in json.dumps(post)
   assert "Worth mentioning" not in json.dumps(post)
@@ -437,6 +439,29 @@ def test_an_offer_goes_into_the_messages_thread_and_replies_there_continue(tmp_p
 
   asyncio.run(reply())
   assert len(starts(api)) == 2   # a normal chat for Ana, in that thread
+
+
+def test_an_offer_invites_a_mention_and_each_default_reply_needs_its_own(tmp_path):
+  api, b = look(tmp_path, review_offer(), review_bot=True)
+  [post] = api.posts()
+  assert post["thread_ts"] == "94.0"
+  assert "@mention me in this thread to continue" in post["blocks"][0]["text"]
+  assert "replying in this thread to say yes" not in starts(api)[0]["system_prompt"]
+
+  async def reply():
+    await b.on_event(plain("96.0", thread_ts="94.0", text="yes please"))
+    assert len(starts(api)) == 1
+    await b.on_event(ev(type="app_mention", user="UANA", channel="CDEV",
+                        ts="97.0", thread_ts="94.0", text=f"<@{BOT}> yes please"))
+    assert len(starts(api)) == 2
+    await b.on_event(plain("98.0", thread_ts="94.0", text="also check the docs"))
+    assert not any(path == "/api/chats/chat-2/messages" for _, path, _ in api.mobius)
+    await b.on_event(ev(type="app_mention", user="UANA", channel="CDEV",
+                        ts="99.0", thread_ts="94.0", text=f"<@{BOT}> also check the docs"))
+    [follow_up] = [body for _, path, body in api.mobius if path == "/api/chats/chat-2/messages"]
+    assert follow_up["content"] == "also check the docs"
+
+  asyncio.run(reply())
 
 
 def test_offers_stop_at_the_daily_limit(tmp_path):
@@ -486,6 +511,32 @@ def test_switching_a_channel_off_during_a_look_posts_no_offer(tmp_path):
   asyncio.run(flow())
   assert not any(m == "chat.postMessage" for m, _ in api.calls)
   assert b.watch_state("CDEV")["last"]["outcome"] == "offer dropped"
+
+
+def test_quiet_during_a_look_drops_the_offer_and_ticket_only_in_that_thread(tmp_path):
+  api, b = bridge_with(tmp_path, owner={"watched": ["CDEV"]})
+  api.access = {"allowed": [ANA], "blocked": []}
+  b.bot_user = BOT
+
+  def ticket(ts):
+    item = {"reply_to": ts, "title": f"Follow up on {ts}", "details": "Make the app work."}
+    return f"```mobius-ticket\n{json.dumps(item)}\n```"
+
+  async def flow():
+    await b.tick_watch()
+    await b.on_event(plain("95.0", thread_ts="94.0"))
+    await b.on_event(plain("97.0", thread_ts="96.0"))
+    await b.tick_watch(now=time.time() + core.WATCH_SETTLE_SECONDS + 100)
+    await asyncio.sleep(0.05)
+    await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> quiet",
+                        ts="98.0", thread_ts="94.0", channel="CDEV"))
+    api.answer("chat-1", "\n\n".join([offer(), ticket("95.0"), ticket("97.0")]))
+    await asyncio.wait_for(b.look_tasks["CDEV"], 3)
+
+  asyncio.run(flow())
+  [post] = api.posts()
+  assert post["thread_ts"] == "96.0" and "Follow up on 97.0" in post["text"]
+  assert b.watch_state("CDEV")["last"]["detail"] == "this thread is quiet"
 
 
 def test_switching_a_channel_off_cancels_a_look_under_way(tmp_path):
@@ -637,6 +688,7 @@ def test_only_someone_new_to_a_thread_is_named_in_their_message(tmp_path):
   # Who started the chat is in its standing instructions; a follow-up from
   # them is just their words, and only a different person is introduced.
   api, b = bridge_with(tmp_path, access=[ANA, BEN])
+  api.thread_reply_settings = {"require_mention": False}
 
   async def flow():
     await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> deploy status?", ts="7.0", channel="CDEV"))

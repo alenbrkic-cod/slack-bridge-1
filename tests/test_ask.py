@@ -145,6 +145,7 @@ def test_a_workspace_member_nobody_saved_can_ask_too(tmp_path):
 
 def test_a_thread_started_at_the_old_ask_first_level_keeps_its_chat(tmp_path):
   api, b = bridge_with(tmp_path, {})
+  api.thread_reply_settings = {"require_mention": False}
   reply = ev(type="message", channel_type="channel", user="UANA", text="and the next one?",
              ts="6.0", thread_ts="5.0", channel="CDEV")
   old_key = core.thread_key(core.parse_event(reply, BOT).scope, core.OLD_ASK)

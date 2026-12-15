@@ -78,7 +78,14 @@ class FakeApi:
       return {"ok": True, "url": self.ws_url}
     return {"ok": True}
 
+  # No owner setting is saved by default.
+  thread_reply_settings = None
+
   def json(self, method, path, body=None):
+    if method == "GET" and path.endswith("/" + bridge.THREAD_REPLIES_OWNER_FILE):
+      if self.thread_reply_settings is None:
+        raise RuntimeError("GET thread reply settings -> 404")
+      return self.thread_reply_settings
     self.mobius.append((method, path, body))
     if path == "/api/app-chats/start":
       chat_id = f"chat-{len(self.chats) + 1}"
@@ -202,6 +209,48 @@ def test_reply_is_the_text_after_the_last_tool_step():
   assert core.finished_reply(chat, 100, set()).text == "Done: 3 PRs."
   assert core.finished_reply(chat, 300, set()) is None     # older than the request
   assert core.finished_reply(chat, 100, {"a"}) is None     # already posted
+
+
+def test_quiet_stops_owed_replies_and_survives_reconnect_but_allows_mentions(tmp_path):
+  api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}
+  b.bot_user = BOT
+
+  def event(ts, text, *, root="1.0", mention=False):
+    return ev(type="app_mention" if mention else "message", channel_type="channel",
+              user="UANA", text=f"<@{BOT}> {text}" if mention else text,
+              ts=ts, thread_ts=root, channel="CDEV")
+
+  async def flow():
+    await b.on_event(event("1.0", "first question", mention=True))
+    await b.on_event(event("2.0", "stop replying and suggesting in this thread",
+                           mention=True))
+    api.answer("chat-1", "This old answer must not go out.")
+    assert not api.posts() and not b.state.threads["slack:T1:CDEV:1.0"]["watching"]
+    b2 = bridge.Bridge(api, bridge.State(b.state.path))
+    b2.bot_user = BOT
+    before = len(api.mobius)
+    await b2.on_event(event("3.0", "a message meant for the team"))
+    assert len(api.mobius) == before
+    await b2.on_event(event("4.0", "direct question", mention=True))
+    api.answer("chat-1", "A direct answer.", mid="a2")
+    await settle(b2)
+    before = len(api.mobius)
+    await b2.on_event(event("5.0", "still meant for the team"))
+    assert len(api.mobius) == before
+    await b2.on_event(event("6.0", "another thread", root="6.0", mention=True))
+    api.answer("chat-2", "Normal in the other thread.")
+    await settle(b2)
+    await b2.on_event(event("7.0", "resume replies", mention=True))
+    await b2.on_event(event("8.0", "automatic follow-up"))
+    api.answer("chat-1", "Automatically answered again.", mid="a3")
+    await settle(b2)
+    assert not b2.state.thread_is_quiet("CDEV", "1.0")
+
+  asyncio.run(flow())
+  assert [p["blocks"][0]["text"] for p in api.posts()] == [
+    "A direct answer.", "Normal in the other thread.", "Automatically answered again.",
+  ]
 
 
 def test_a_turn_is_still_working_only_while_moebius_will_continue_it():
@@ -475,8 +524,47 @@ def test_dm_starts_a_chat_and_the_answer_lands_in_the_thread(tmp_path):
   assert not b.state.threads["slack:T1:DANA:5.5"]["watching"]
 
 
+@pytest.mark.parametrize("level", [core.FULL, core.LIMITED])
+@pytest.mark.parametrize("channel_type, channel", [("channel", "CDEV"), ("im", "DANA")])
+def test_clarifying_answer_continues_the_same_chat_under_the_default(tmp_path, level, channel_type, channel):
+  api, b = make(tmp_path)
+  api.access = {"allowed": [{"id": "UANA", "level": level}], "blocked": []}
+  b.bot_user = BOT
+  is_dm = channel_type == "im"
+
+  def message(ts, text, *, mention=False):
+    return ev(type="app_mention" if mention else "message", channel_type=channel_type,
+              user="UANA", text=f"<@{BOT}> {text}" if mention else text,
+              ts=ts, thread_ts="1.0", channel=channel)
+
+  async def flow():
+    await b.on_event(message("1.0", "deploy?", mention=not is_dm))
+    [start] = [body for _, path, body in api.mobius if path == "/api/app-chats/start"]
+    prompt = start["system_prompt"]
+    assert "In a direct message, they can reply normally." in prompt
+    assert "In a channel thread, explicitly ask them to @mention the bot with their answer" in prompt
+    question = "Which one?" if is_dm else "Which one? Please @mention me with your answer."
+    api.answer("chat-1", question, mid="a1")
+    await settle(b)
+    if not is_dm:
+      before = len(api.calls)
+      await b.on_event(message("1.1", "staging"))
+      assert len(api.calls) == before  # neither a reply nor a reaction
+      assert not any(path.endswith("/messages") for _, path, _ in api.mobius)
+    await b.on_event(message("1.2", "staging", mention=not is_dm))
+    api.answer("chat-1", "Deployed staging.", mid="a2")
+    await settle(b)
+    assert [p["blocks"][0]["text"] for p in api.posts()] == [question, "Deployed staging."]
+
+  asyncio.run(flow())
+  [sent] = [(path, body["content"]) for _, path, body in api.mobius if path.endswith("/messages")]
+  assert sent == ("/api/chats/chat-1/messages", "staging")
+  assert len(api.chats) == 1
+
+
 def test_thread_reply_continues_the_same_chat_without_a_mention(tmp_path):
   api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}
   b.bot_user = BOT
 
   async def flow():
@@ -780,6 +868,7 @@ def test_review_teaching_requires_explicit_wording(text, expected):
 
 def test_review_lesson_uses_same_thread_and_does_not_start_an_agent(tmp_path, monkeypatch):
   api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}
   b.bot_user = BOT
   original = api.request
   def request(method, path, body=None, **kwargs):
@@ -1139,3 +1228,52 @@ def test_chat_usage_reads_through_the_participant_session(monkeypatch):
   assert api.chat_usage("c2") is None
   assert api.chat_usage("c3") == {"runs": []}
   assert seen[0] == ("/api/chats/c1/usage", "sess", {"X-Mobius-Embed-Instance": "inst"})
+
+
+def test_channel_mentions_are_required_in_existing_and_new_threads_unless_resumed(tmp_path):
+  api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}
+  b.bot_user = BOT
+
+  def message(ts, body, root="1.0", *, direct=False, mention=False):
+    return ev(type="app_mention" if mention else "message", user="UANA",
+              channel_type="im" if direct else "channel",
+              channel="DANA" if direct else "CDEV", ts=ts, thread_ts=root,
+              text=f"<@{BOT}> {body}" if mention else body)
+
+  async def flow():
+    # A chat and a plain follow-up from before the default changes.
+    await b.on_event(message("1.0", "first question", mention=True))
+    await b.on_event(message("2.0", "ordinary follow-up with automatic replies enabled"))
+    api.answer("chat-1", "Existing answer.")
+    await settle(b)
+
+    api.thread_reply_settings = None
+    b2 = bridge.Bridge(api, bridge.State(b.state.path))
+    b2.bot_user = BOT
+    before = len(api.mobius)
+    await b2.on_event(message("3.0", "plain reply to the existing chat"))
+    assert len(api.mobius) == before
+
+    await b2.on_event(message("4.0", "new thread", root="4.0", mention=True))
+    api.answer("chat-2", "New answer.")
+    await settle(b2)
+    before = len(api.mobius)
+    await b2.on_event(message("5.0", "plain reply to the new chat", root="4.0"))
+    assert len(api.mobius) == before
+
+    await b2.on_event(message("6.0", "resume replies", mention=True))
+    b3 = bridge.Bridge(api, bridge.State(b.state.path))
+    b3.bot_user = BOT
+    await b3.on_event(message("7.0", "ordinary reply after resuming"))
+    api.answer("chat-1", "Resumed answer.", mid="a2")
+    await settle(b3)
+
+    await b3.on_event(message("8.0", "a DM without a mention", root="8.0", direct=True))
+    api.answer("chat-3", "DM answer.")
+    await settle(b3)
+
+  asyncio.run(flow())
+  assert [p["blocks"][0]["text"] for p in api.posts()] == [
+    "Existing answer.", "New answer.", "Resumed answer.", "DM answer.",
+  ]
