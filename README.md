@@ -122,8 +122,8 @@ their locked-down environment that chat's outbox as its only writable folder.
   installed, it also offers a Review Bot review of an open pull request
   someone links (a draft counts), once per pull request per channel and at
   most 3 review offers per channel a day, on top of the other offers; a
-  merged or closed one gets nothing. Replies in that thread
-  continue as a normal chat at the replier's level. Switching a channel off
+  merged or closed one gets nothing. @mention the bot in the offer's thread
+  to continue as a normal chat at the replier's level. Switching a channel off
   forgets what was waiting and stops a look already under way: its offer is
   never posted.
 

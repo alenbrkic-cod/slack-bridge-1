@@ -524,6 +524,44 @@ def test_dm_starts_a_chat_and_the_answer_lands_in_the_thread(tmp_path):
   assert not b.state.threads["slack:T1:DANA:5.5"]["watching"]
 
 
+@pytest.mark.parametrize("level", [core.FULL, core.LIMITED])
+@pytest.mark.parametrize("channel_type, channel", [("channel", "CDEV"), ("im", "DANA")])
+def test_clarifying_answer_continues_the_same_chat_under_the_default(tmp_path, level, channel_type, channel):
+  api, b = make(tmp_path)
+  api.access = {"allowed": [{"id": "UANA", "level": level}], "blocked": []}
+  b.bot_user = BOT
+  is_dm = channel_type == "im"
+
+  def message(ts, text, *, mention=False):
+    return ev(type="app_mention" if mention else "message", channel_type=channel_type,
+              user="UANA", text=f"<@{BOT}> {text}" if mention else text,
+              ts=ts, thread_ts="1.0", channel=channel)
+
+  async def flow():
+    await b.on_event(message("1.0", "deploy?", mention=not is_dm))
+    [start] = [body for _, path, body in api.mobius if path == "/api/app-chats/start"]
+    prompt = start["system_prompt"]
+    assert "In a direct message, they can reply normally." in prompt
+    assert "In a channel thread, explicitly ask them to @mention the bot with their answer" in prompt
+    question = "Which one?" if is_dm else "Which one? Please @mention me with your answer."
+    api.answer("chat-1", question, mid="a1")
+    await settle(b)
+    if not is_dm:
+      before = len(api.calls)
+      await b.on_event(message("1.1", "staging"))
+      assert len(api.calls) == before  # neither a reply nor a reaction
+      assert not any(path.endswith("/messages") for _, path, _ in api.mobius)
+    await b.on_event(message("1.2", "staging", mention=not is_dm))
+    api.answer("chat-1", "Deployed staging.", mid="a2")
+    await settle(b)
+    assert [p["blocks"][0]["text"] for p in api.posts()] == [question, "Deployed staging."]
+
+  asyncio.run(flow())
+  [sent] = [(path, body["content"]) for _, path, body in api.mobius if path.endswith("/messages")]
+  assert sent == ("/api/chats/chat-1/messages", "staging")
+  assert len(api.chats) == 1
+
+
 def test_thread_reply_continues_the_same_chat_without_a_mention(tmp_path):
   api, b = make(tmp_path)
   api.thread_reply_settings = {"require_mention": False}

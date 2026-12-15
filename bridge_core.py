@@ -78,7 +78,9 @@ activity and thinking are not posted.
 - Never put secrets, tokens, passwords, keys or private owner data in a reply.
 - Slack users cannot see or answer Möbius cards (questions, approvals, restarts, \
 secure input). When you need a decision from the person asking, ask it in your \
-reply text and end the turn: their reply in the thread continues this chat. \
+reply text and end the turn. In a direct message, they can reply normally. \
+In a channel thread, explicitly ask them to @mention the bot with their answer \
+so it reaches this chat even when automatic replies are off. \
 Use a card only for something that genuinely needs the owner's own approval; \
 Slack is told the turn is waiting for the owner in Möbius.
 - Whenever you leave a Möbius card for the owner (a restart, an approval, \
