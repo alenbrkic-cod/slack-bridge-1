@@ -1640,8 +1640,8 @@ class Bridge:
         self.state.log(where=thread["channel"], chat_id=chat_id, outcome="approval notice failed",
                        detail=type(exc).__name__)
       if hold or not idle:
-        # A queued @mention in a quiet thread must not stream an older turn
-        # that was already running when the person asked for quiet.
+        # In a quiet thread, even a directed @mention gets only a final
+        # answer: streaming could expose an older turn the mention queued behind.
         if running and not self.state.thread_is_quiet(thread["channel"], thread["thread_ts"]):
           await self.stream(thread, chat)
         continue

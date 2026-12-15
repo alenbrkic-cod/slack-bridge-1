@@ -14,6 +14,11 @@ tickets there. You can still @mention the bot for a one-off answer.
 **@Möbius resume replies** enables automatic follow-ups in that thread. The quiet
 setting survives a reconnect and leaves other threads alone.
 
+The bot also recognizes **@Möbius stop replying in this thread** as an alias
+for quiet, including “stop replying and suggesting in this thread.” An optional
+“unless …” ending does not configure an exception; a new @mention still asks
+for a one-off answer.
+
 ## How it works
 
 - A background job keeps one Slack **Socket Mode** connection open. Your Möbius
