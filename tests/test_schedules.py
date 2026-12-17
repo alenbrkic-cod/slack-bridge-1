@@ -178,6 +178,55 @@ def test_a_due_schedule_posts_its_answer_as_a_new_channel_message_once(tmp_path)
   assert run["last"]["outcome"] == "posted" and run["last_text"].startswith("*AI today*")
 
 
+def test_untagged_reply_to_a_scheduled_post_starts_a_normal_chat_after_restart(tmp_path, monkeypatch):
+  api, b = make(tmp_path)
+  api.thread_reply_settings = {"require_mention": False}  # replies without a mention are opt-in
+  b.team_id = "T1"
+  add_schedule(b)
+  root = "123.4"
+  report = "The new agent release shipped."
+  original_slack = api.slack
+
+  def slack(method, params=None, **kw):
+    result = original_slack(method, params, **kw)
+    if method == "chat.postMessage" and not params.get("thread_ts"):
+      return {**result, "channel": "CDEV", "ts": root}
+    if method == "conversations.replies":
+      raise bridge.SlackError("missing_scope")
+    if method == "conversations.history" and params.get("inclusive") == "true":
+      return {**result, "messages": [{"user": BOT, "ts": root, "text": report}]}
+    return result
+
+  monkeypatch.setattr(api, "slack", slack)
+
+  async def flow():
+    await b.tick_schedules(now=at("2026-11-30T09:00:10"))
+    await asyncio.sleep(0.02)
+    api.answer("chat-1", report)
+    await finish_runs(b)
+
+    # The invitation must outlive the schedule job. Unrelated roots still
+    # require an @mention, and the schedule's own chat is never resumed.
+    reopened = bridge.Bridge(api, bridge.State(b.state.path))
+    reopened.team_id = "T1"
+    reopened.bot_user = BOT
+    await reopened.on_event(ev(type="message", channel_type="group", channel="CDEV",
+                               user="UANA", text="unrelated", ts="123.6", thread_ts="123.5"))
+    await reopened.on_event(ev(type="message", channel_type="group", channel="CDEV",
+                               user="UANA", text="What changed?", ts="123.7", thread_ts=root))
+    api.answer("chat-2", "Here are the changes.")
+    await settle(reopened)
+
+  asyncio.run(flow())
+  scheduled, follow_up = [body for _, path, body in api.mobius if path == "/api/app-chats/start"]
+  assert scheduled["system_prompt"] == core.SCHEDULED_SYSTEM_PROMPT
+  assert follow_up["scope"] == f"slack:T1:CDEV:{root}"
+  assert follow_up["content"].startswith("What changed?")
+  assert report in follow_up["content"]
+  assert not any(path == "/api/chats/chat-1/messages" for _, path, _ in api.mobius)
+  assert api.posts()[-1]["thread_ts"] == root
+
+
 def test_the_next_run_sees_the_previous_post(tmp_path):
   api, b = make(tmp_path)
   item = add_schedule(b)
@@ -599,7 +648,7 @@ def test_the_bridge_finds_the_person_and_only_messages_people_who_may_use_the_bo
   assert sum(1 for m, _ in api.calls if m == "users.list") == 1  # looked up once, then kept
 
 
-def test_a_reminder_for_someone_is_sent_to_them_once_and_then_ends(tmp_path):
+def test_a_reminder_for_someone_is_sent_to_them_once_and_then_ends(tmp_path, monkeypatch):
   api = PeopleApi()
   b = bridge.Bridge(api, bridge.State(tmp_path / "s.json"), origin="https://m.example")
   b.bot_user, b.team_id = BOT, "T1"
@@ -615,6 +664,8 @@ def test_a_reminder_for_someone_is_sent_to_them_once_and_then_ends(tmp_path):
       text = await b.apply_schedule_blocks(thread, block({**ONCE, "to": "@Ben"}))
     finally:
       bridge.time.time = real
+    # The expiry check compares the actual run timestamp to the simulated tick.
+    monkeypatch.setattr(bridge.time, "time", lambda: at("2026-12-08T16:00:10"))
     await b.tick_schedules(now=at("2026-12-08T16:00:10"))
     await asyncio.sleep(0.02)
     api.answer("chat-1", "Hi Ben, PR 123 is still waiting for your review.")
@@ -785,3 +836,320 @@ def test_a_post_set_up_in_a_dm_is_described_as_sent_by_the_bot_to_its_creator():
   assert core.schedule_destination(dm) == "a direct message from the Möbius bot to Ana"
   assert core.schedule_destination({"channel": "C1", "where": "#dev"}) == "#dev"
   assert "It goes to a direct message from the Möbius bot to Ana" in core.scheduled_request(dm, "today")
+
+
+def edit(cmd, schedules, *, user="UANA", level=core.FULL, choices=None, now_ms=0):
+  elsewhere = core.ScheduleOrigin("DANA", "a direct message", user, "ana", level)
+  editor = core.ScheduleEditor(user, level, choices or {})
+  return core.apply_schedule_blocks(
+    block({"action": "edit", **cmd}), elsewhere, schedules, None, now_ms, editor=editor)
+
+
+def test_edit_changes_only_requested_fields_even_at_the_schedule_limit():
+  _, [item], _ = apply(block(DAILY))
+  full = [item, *[{"id": str(i)} for i in range(core.MAX_SCHEDULES - 1)]]
+  text, updated, [change] = edit(
+    {"schedule": "ai RELEASES", "instructions": "Only post significant releases."},
+    full, choices={"paused": ["s1"], "full": ["s1"]}, now_ms=5000)
+  assert change.kind == "edited"
+  assert updated == [{**item, "instructions": "Only post significant releases."}, *full[1:]]
+  assert "🗓️ Updated *" in text and "#dev-team" not in text
+
+
+@pytest.mark.parametrize("user, level, choices, expected", [
+  ("UBEN", core.FULL, {}, "No schedule you created matches"),
+  ("UANA", core.LIMITED, {"full": ["s1"]}, "requires Full access"),
+  ("UANA", core.FULL, {"deleted": ["s1"]}, "No schedule you created matches"),
+])
+def test_edit_does_not_override_creator_or_owner_access(user, level, choices, expected):
+  _, schedules, _ = apply(block(DAILY))
+  text, updated, changes = edit(
+    {"id": "s1", "instructions": "Changed."}, schedules, user=user, level=level, choices=choices)
+  assert updated == schedules and changes == []
+  assert expected in text and "AI releases" not in text and "#dev-team" not in text
+
+
+@pytest.mark.parametrize("patch", [
+  {"channel": "#unchecked"}, {"to": "UNCHECKED"}, {"since": 99}, {"full": True},
+  {"time": "early"}, {"days": [0]}, {"date": "2026-12-01", "days": [2]},
+])
+def test_edit_rejects_bad_timing_or_any_attempt_to_change_protected_fields(patch):
+  _, schedules, _ = apply(block(DAILY))
+  text, updated, changes = edit({"id": "s1", "instructions": "Changed.", **patch}, schedules)
+  assert updated == schedules and changes == []
+  assert "No schedule was changed" in text
+
+
+def move(cmd, schedules, *, user="UANA", level=core.FULL, targets=None, people=None):
+  origin = core.ScheduleOrigin("DANA", "a direct message", user, "ana", level)
+  editor = core.ScheduleEditor(user, level, {})
+  return core.apply_schedule_blocks(
+    block({"action": "edit", **cmd}), origin, schedules, None, 0, editor=editor,
+    edit_targets=targets, edit_people=people)
+
+
+def test_edit_can_move_a_schedule_to_another_checked_channel_keeping_everything_else():
+  _, [item], _ = apply(block(DAILY))
+  ops = core.ScheduleTarget(channel="COPS", where="#ops")
+  text, [moved], [change] = move({"id": "s1", "channel": "#ops"}, [item], targets={"#ops": ops})
+  assert moved == {**item, "channel": "COPS", "where": "#ops"}
+  assert change.moved_from == item["where"] and "now posts in #ops" in text
+  text, _, changes = move({"id": "s1", "channel": "#ops"}, [moved], targets={"#ops": ops})
+  assert changes == [] and "already matches" in text
+
+
+def test_edit_can_move_a_channel_schedule_to_a_dm_and_back():
+  _, [item], _ = apply(block(DAILY))
+  ana = core.ScheduleTarget(channel="UANA", where="a direct message to Ana", to={"id": "UANA", "name": "Ana"})
+  _, [dm], _ = move({"id": "s1", "to": "@Ana", "time": "10:00"}, [item], people={"@Ana": ana})
+  assert dm["channel"] == "UANA" and dm["to"] == {"id": "UANA", "name": "Ana"} and dm["time"] == "10:00"
+  dev = core.ScheduleTarget(channel=item["channel"], where=item["where"])
+  _, [back], _ = move({"id": "s1", "channel": "#dev-team"}, [dm], targets={"#dev-team": dev})
+  assert "to" not in back and back["channel"] == item["channel"]
+
+
+@pytest.mark.parametrize("cmd, targets, people, level, expected", [
+  ({"channel": "#ops"}, {"#ops": "the Möbius bot isn't in #ops"}, {}, core.FULL, "isn't in #ops"),
+  ({"channel": "#ops"}, {}, {}, core.FULL, "couldn't be checked"),
+  ({"channel": "#ops", "to": "@Ana"}, {}, {}, core.FULL, "not both"),
+  ({"to": "@Ben"}, {}, {"@Ben": core.ScheduleTarget("UBEN", "a direct message to Ben", {"id": "UBEN", "name": "Ben"})},
+   core.LIMITED, "only someone with full access"),
+])
+def test_edit_refuses_a_move_slack_did_not_confirm_for_the_editor(cmd, targets, people, level, expected):
+  _, [item], _ = apply(block(DAILY))
+  text, updated, changes = move({"id": "s1", **cmd}, [item], level=level, targets=targets, people=people)
+  assert updated == [item] and changes == [] and expected in text
+
+
+def test_edit_by_title_refuses_ambiguity_without_matching_someone_elses_title():
+  _, [item], _ = apply(block(DAILY))
+  cmd = {"schedule": "AI releases", "instructions": "Changed."}
+  other = {**item, "id": "other", "created_by": {"id": "UBEN"}}
+  text, updated, [change] = edit(cmd, [other, item], level=core.LIMITED)
+  assert updated == [other, {**item, "instructions": "Changed."}]
+  duplicate = {**item, "id": "duplicate"}
+  text, _, changes = edit(cmd, [other, item, duplicate], level=core.LIMITED)
+  assert "More than one" in text and changes == []
+
+
+def test_editing_timing_does_not_make_an_earlier_slot_due():
+  _, schedules, _ = apply(block(DAILY))
+  now = at("2026-11-30T09:10")
+  _, [updated], _ = edit({"id": "s1", "time": "09:05"}, schedules, now_ms=int(now * 1000))
+  assert core.schedule_due(updated, 0, now) is None
+  assert core.schedule_due(updated, 0, at("2026-12-01T09:06")) == at("2026-12-01T09:05")
+
+
+def test_future_one_time_reminder_can_move_but_cannot_be_revived():
+  now = at("2026-12-08T12:00")
+  _, schedules, _ = apply(block(ONCE), now_ms=int(now * 1000))
+  _, [moved], _ = edit({"id": "s1", "time": "17:00"}, schedules, now_ms=int(now * 1000))
+  assert moved["date"] == "2026-12-08" and moved["time"] == "17:00"
+  text, _, changes = edit({"id": "s1", "date": "2026-12-09"}, schedules,
+                          now_ms=int(at("2026-12-08T16:01") * 1000))
+  assert "already passed" in text and changes == []
+
+
+def test_edit_from_a_dm_keeps_the_original_channel_history_and_owner_settings(tmp_path):
+  api, b = make(tmp_path)
+  item = add_schedule(b, title="Release watch", time="15:00", tz=TZ)
+  sid = item["id"]
+  api.owner_choices = {"paused": [sid], "full": [sid]}
+  existing_run = {"last": {"outcome": "posted"}, "last_text": "Previous report"}
+  b.state.data["schedule_runs"][sid] = existing_run
+  new_instructions = "Post only when a release offers a concrete Möbius benefit."
+
+  async def flow():
+    await b.on_event(ev(type="message", user="UANA", text="Edit my watch to post only useful releases.",
+                        ts="7.0", channel="DANA", channel_type="im"))
+    [start] = [body for _, path, body in api.mobius if path == "/api/app-chats/start"]
+    assert '"action": "edit"' in start["system_prompt"]
+    api.chats["chat-1"]["messages"].append({"role": "user", "cid": start["cid"]})
+    api.answer("chat-1", block({"action": "edit", "schedule": item["title"],
+                                "instructions": new_instructions}))
+    await settle(b)
+
+  asyncio.run(flow())
+  [post] = api.posts()
+  assert post["channel"] == "DANA" and "🗓️ Updated *" in post["blocks"][0]["text"]
+  assert "#dev-team" not in post["blocks"][0]["text"]
+  [updated] = b.schedules
+  assert updated == {**item, "instructions": new_instructions}
+  assert b.schedule_run(sid) is existing_run
+  assert b.schedule_access(updated, api.owner_choices) is None
+  [published] = api.published()
+  assert published["channel"] == "CDEV" and published["last"] == existing_run["last"]
+  assert any(p["title"] == "Slack schedule edited" for p in api.pushes())
+  assert bridge.State(b.state.path).data["schedules"] == [updated]
+
+
+def test_another_person_joining_the_thread_cannot_lend_their_identity_to_an_edit(tmp_path):
+  api, b = make(tmp_path)
+  item = add_schedule(b)
+  thread = {
+    "channel": "COTHER", "where": "#other", "level": core.FULL,
+    "asker": {"id": "UANA", "name": "ana"},
+    "pending": [{"cid": "ben-request", "user": "UBEN", "name": "ben"},
+                {"cid": "ana-request", "user": "UANA", "name": "ana"}],
+  }
+  api.users["UBEN"] = {**api.users["UANA"], "id": "UBEN"}
+  api.access = {"allowed": [{"id": uid, "name": uid} for uid in ("UANA", "UBEN")], "blocked": []}
+  answer = block({"action": "edit", "id": item["id"], "instructions": "Not mine."})
+  chat = {"messages": [
+    {"role": "user", "cid": "ben-request"},
+    {"role": "assistant", "id": "a1", "ts": 1, "content": answer},
+    {"role": "user", "cid": "ana-request"},
+  ]}
+  reply = core.finished_reply(chat, 0, set())
+  text = asyncio.run(b.apply_schedule_blocks(thread, reply.text, request_cid=reply.request_cid))
+  assert "No schedule you created matches" in text and b.schedules == [item]
+  assert api.published() is None
+
+
+@pytest.mark.parametrize("access", [
+  {"allowed": [], "blocked": [{"id": "UANA", "name": "ana"}]},
+  "broken",  # an unreadable Team list admits nobody, as for a message
+])
+def test_a_blocked_creator_cannot_edit_even_when_the_team_list_is_unreadable(tmp_path, access):
+  api, b = make(tmp_path)
+  b.team_id = "T1"
+  api.users["UANA"] = {**api.users["UANA"], "team_id": "T1"}  # a member of the bot's own workspace
+  item = add_schedule(b)
+  api.access = access
+  thread = {"channel": "DANA", "where": "a direct message", "level": core.FULL,
+            "pending": [{"cid": "ana-request", "user": "UANA", "name": "ana"}]}
+  answer = block({"action": "edit", "id": item["id"], "instructions": "Changed."})
+  text = asyncio.run(b.apply_schedule_blocks(thread, answer, request_cid="ana-request"))
+  assert "couldn't verify the editor" in text and b.schedules == [item]
+  assert api.published() is None
+
+
+def test_a_null_field_in_an_edit_leaves_that_field_unchanged():
+  _, [weekdays], _ = apply(block({**DAILY, "days": [1, 2, 3, 4, 5]}))
+  text, [updated], _ = edit({"id": "s1", "days": None, "title": None, "time": "10:00"}, [weekdays])
+  assert updated["days"] == [1, 2, 3, 4, 5] and updated["title"] == weekdays["title"]
+  assert updated["time"] == "10:00" and "at 10:00" in text
+  text, [same], changes = edit({"id": "s1", "days": None}, [weekdays])
+  assert "named nothing to change" in text and same == weekdays and changes == []
+
+
+HOURLY = {**{k: v for k, v in DAILY.items() if k != "time"}, "cadence": "hourly"}
+
+
+@pytest.mark.parametrize("extra", [{"date": "2026-12-01"}, {"time": "09:00"}])
+def test_hourly_refuses_a_single_date_or_time(extra):
+  text, schedules, _ = apply(block({**HOURLY, **extra}))
+  assert schedules == [] and "omit time and date" in text
+
+
+def test_switching_to_hourly_keeps_identity_and_does_not_backfill():
+  _, [daily], _ = apply(block(DAILY))
+  changed_at = int(at("2026-11-30T09:10") * 1000)
+  _, [hourly], _ = edit({"id": "s1", "cadence": "hourly"}, [daily],
+                        choices={"paused": ["s1"], "full": ["s1"]}, now_ms=changed_at)
+  assert hourly == {**{k: v for k, v in daily.items() if k != "time"},
+                    "cadence": "hourly", "since": changed_at}
+  assert core.schedule_due(hourly, 0, changed_at / 1000) is None
+  assert core.schedule_due(hourly, 0, at("2026-11-30T10:01")) == at("2026-11-30T10:00")
+  _, [daily_again], _ = edit({"id": "s1", "cadence": "daily", "time": "11:00"},
+                             [hourly], now_ms=changed_at + 1)
+  assert "cadence" not in daily_again and daily_again["time"] == "11:00"
+
+
+def test_hourly_respects_local_weekdays_in_a_non_whole_hour_zone():
+  _, [item], _ = apply(block({**HOURLY, "days": [1], "tz": "Asia/Kathmandu"}))
+  zone = ZoneInfo("Asia/Kathmandu")
+  monday = datetime(2026, 11, 30, 0, tzinfo=zone).timestamp()
+  tuesday = datetime(2026, 12, 1, 0, tzinfo=zone).timestamp()
+  assert core.schedule_due(item, 0, monday + 10) == monday
+  assert core.schedule_due(item, 0, tuesday + 10) is None
+
+
+def test_hourly_runs_at_both_real_repeated_hours_and_skips_nonexistent_hours():
+  _, [item], _ = apply(block(HOURLY))
+  autumn = datetime(2026, 10, 25, 2, tzinfo=ZoneInfo(TZ))
+  first = autumn.timestamp()
+  second = autumn.replace(fold=1).timestamp()
+  assert core.schedule_due(item, 0, first + 10) == first
+  assert core.schedule_due(item, first, second + 10) == second
+  before = at("2026-03-29T01:00")
+  after = at("2026-03-29T03:00")
+  assert after - before == 3600
+  assert core.schedule_due(item, before, after - 1) is None
+  assert core.schedule_due(item, before, after + 10) == after
+
+
+def test_hourly_runner_starts_once_each_hour_without_live_slack(tmp_path):
+  api, b = make(tmp_path)
+  _, [item], _ = apply(block(HOURLY))
+  b.state.data["schedules"] = [item]
+
+  async def flow():
+    await b.publish_schedules()
+    for hour, chat in [(9, "chat-1"), (10, "chat-2")]:
+      slot = at(f"2026-11-30T{hour:02}:00")
+      await b.tick_schedules(now=slot + 10)
+      await asyncio.sleep(0.02)
+      api.answer(chat, f"Report for {hour}.")
+      await finish_runs(b)
+      await b.tick_schedules(now=slot + 60)
+
+  asyncio.run(flow())
+  assert [post["blocks"][0]["text"] for post in api.posts()] == ["Report for 9.", "Report for 10."]
+  assert api.published()[0]["when"] == "every hour (Europe/Berlin)"
+
+
+# Run now from the window ---------------------------------------------------------------
+
+def test_run_now_posts_once_off_schedule_and_keeps_the_schedule(tmp_path):
+  api, b = make(tmp_path)
+  item = add_schedule(b)
+  pressed = at("2026-11-30T14:00")
+  api.owner_choices = {"run_now": {item["id"]: int(pressed * 1000)}}
+
+  async def flow():
+    await b.tick_schedules(now=pressed + 5)
+    await asyncio.sleep(0.02)
+    api.answer("chat-1", "Posted early.")
+    await finish_runs(b)
+    await b.tick_schedules(now=pressed + 40)  # the same press is never run twice
+
+  asyncio.run(flow())
+  assert [p["blocks"][0]["text"] for p in api.posts()] == ["Posted early."]
+  assert api.published()[0]["run_now_seen"] == int(pressed * 1000)
+  # The regular moment still comes the next morning.
+  assert core.schedule_due(item, float(b.schedule_run(item["id"]).get("slot") or 0),
+                           at("2026-12-01T09:00:10")) == at("2026-12-01T09:00")
+
+
+@pytest.mark.parametrize("why", ["paused", "late"])
+def test_run_now_is_dropped_while_paused_or_when_seen_too_late(tmp_path, why):
+  api, b = make(tmp_path)
+  item = add_schedule(b)
+  pressed = at("2026-11-30T14:00")
+  api.owner_choices = {"run_now": {item["id"]: int(pressed * 1000)}}
+  if why == "paused":
+    api.owner_choices["paused"] = [item["id"]]
+  later = pressed + (5 if why == "paused" else core.SCHEDULE_CATCH_UP_SECONDS + 60)
+  asyncio.run(b.tick_schedules(now=later))
+  assert not b.schedule_tasks and api.posts() == []
+  assert api.published()[0]["run_now_seen"] == int(pressed * 1000)  # the window stops showing Starting
+
+
+def test_running_a_one_time_post_early_does_not_send_it_again_at_its_moment(tmp_path):
+  api, b = make(tmp_path)
+  item = add_schedule(b, days=None, date="2026-12-02", time="10:00")
+  pressed = at("2026-11-30T14:00")
+  api.owner_choices = {"run_now": {item["id"]: int(pressed * 1000)}}
+
+  async def flow():
+    await b.tick_schedules(now=pressed + 5)
+    await asyncio.sleep(0.02)
+    api.answer("chat-1", "Reminder, early.")
+    await finish_runs(b)
+    await b.tick_schedules(now=at("2026-12-02T10:00:10"))
+
+  asyncio.run(flow())
+  assert [p["blocks"][0]["text"] for p in api.posts()] == ["Reminder, early."]
+  assert len([1 for _, path, _ in api.mobius if path == "/api/app-chats/start"]) == 1
+  assert b.schedule_run(item["id"])["last"]["outcome"] == "posted"

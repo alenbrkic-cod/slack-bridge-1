@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  Analytics, CheckCircleFilled, Copy, ExclamationMarkCircle, Key, Reload, Chat, ChevronDown, ChevronRight, Chats, Calendar, Clock, ConnectApps, History, Home, Lightbulb, Members, Plus, Settings,
+  Analytics, CheckCircleFilled, Play, Copy, ExclamationMarkCircle, Key, Reload, Chat, ChevronDown, ChevronRight, Chats, Calendar, Clock, ConnectApps, History, Home, Lightbulb, Members, Plus, Settings,
 } from '@openai/apps-sdk-ui/components/Icon'
 import { People, PEOPLE_CSS, usePeople } from './People.jsx'
 import { DeleteAppCard, DELETE_APP_CSS, DELETED_FILE, SlackApp, SLACK_APP_CSS, stillDeleted, useOwedCleanup } from './SlackApp.jsx'
@@ -44,8 +44,10 @@ const STALE_SECONDS = 180
 // Key answers that turn into 'granted' only when the owner has just allowed the key.
 const JUST_ALLOWED = new Set(['pending', 'denied', 'paused', 'sites-pending'])
 // The bridge job writes schedules.json (it alone adds and runs schedules);
-// this window writes only schedule-owner.json, the owner's pauses, deletions and
-// the schedules given full access (every other schedule runs with the web only).
+// this window writes only schedule-owner.json, the owner's pauses, deletions,
+// the schedules given full access (every other schedule runs with the web only)
+// and run_now: {id: ms} for Run now presses (the bridge runs each press once and
+// reports the newest one it took as run_now_seen).
 const SCHEDULES = 'schedules.json'
 const SCHEDULE_OWNER = 'schedule-owner.json'
 const CHAT_LIST_OWNER = 'chat-list-owner.json'
@@ -409,7 +411,7 @@ function ChatList({ state }) {
 
 function useSchedules() {
   const [list, setList] = useState([])
-  const [choices, setChoices] = useState({ paused: [], deleted: [], full: [] })
+  const [choices, setChoices] = useState({ paused: [], deleted: [], full: [], run_now: {} })
   const [error, setError] = useState('')
   const reload = useCallback(async () => {
     try {
@@ -417,7 +419,10 @@ function useSchedules() {
         window.mobius.storage.get(SCHEDULES), window.mobius.storage.get(SCHEDULE_OWNER),
       ])
       setList(Array.isArray(saved?.schedules) ? saved.schedules : [])
-      setChoices({ paused: owner?.paused || [], deleted: owner?.deleted || [], full: owner?.full || [] })
+      setChoices({
+        paused: owner?.paused || [], deleted: owner?.deleted || [], full: owner?.full || [],
+        run_now: owner?.run_now && typeof owner.run_now === 'object' ? owner.run_now : {},
+      })
       setError('')
     } catch {
       setError('Couldn’t read the schedules. They will reload shortly.')
@@ -440,8 +445,9 @@ function useSchedules() {
 // named only when it differs from the viewer's.
 function scheduleWhen(s) {
   const m = /^(\d{1,2}):(\d{2})$/.exec(s.time || '')
-  if (!m) return s.when ? s.when[0].toUpperCase() + s.when.slice(1) : ''
-  const at = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' })
+  const hourly = s.cadence === 'hourly'
+  if (!m && !hourly) return s.when ? s.when[0].toUpperCase() + s.when.slice(1) : ''
+  const at = m && new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' })
     .format(new Date(Date.UTC(2024, 0, 1, +m[1], +m[2])))
   // 2024-01-01 was a Monday, so day d (1 = Monday) is Jan d.
   const dayName = (d, width) => new Intl.DateTimeFormat(undefined, { weekday: width, timeZone: 'UTC' })
@@ -460,7 +466,10 @@ function scheduleWhen(s) {
     else on = 'Every ' + new Intl.ListFormat(undefined, { type: 'conjunction' }).format(days.map((d) => dayName(d, 'short')))
   }
   const here = Intl.DateTimeFormat().resolvedOptions().timeZone
-  return `${on} at ${at}${s.tz && s.tz !== here ? ` (${s.tz.replace(/_/g, ' ')})` : ''}`
+  const when = hourly
+    ? on === 'Every day' ? 'Every hour' : `Every hour · ${on}`
+    : `${on} at ${at}`
+  return `${when}${s.tz && s.tz !== here ? ` (${s.tz.replace(/_/g, ' ')})` : ''}`
 }
 
 // Where a post lands. A direct message is sent by the bot to a person (the one
@@ -494,10 +503,15 @@ function Schedules({ state }) {
   }
   const remove = (id) => {
     setConfirming('')
+    const { [id]: _pressed, ...runNow } = choices.run_now
     save({
       ...choices, paused: choices.paused.filter((x) => x !== id),
-      full: choices.full.filter((x) => x !== id), deleted: [...choices.deleted, id],
+      full: choices.full.filter((x) => x !== id), deleted: [...choices.deleted, id], run_now: runNow,
     })
+  }
+  const runNow = (id) => {
+    setConfirming('')
+    save({ ...choices, run_now: { ...choices.run_now, [id]: Date.now() } })
   }
   const setFull = (id, on) => {
     setConfirming('')
@@ -526,6 +540,8 @@ function Schedules({ state }) {
           const full = choices.full.includes(s.id)
           const last = s.last
           const isOpen = open === s.id
+          // Pressed, and the bridge hasn't taken the press yet (it looks every half minute).
+          const starting = !s.running && (choices.run_now[s.id] || 0) > (s.run_now_seen || 0)
           const bodyId = `sb-sched-${s.id}`
           return (
             <div className={`sb-sched${isOpen ? ' open' : ''}${paused ? ' paused' : ''}`} key={s.id}>
@@ -537,6 +553,7 @@ function Schedules({ state }) {
                   <span className="sb-sched-when">
                     {paused && <span className="sb-tag">Paused</span>}
                     {s.running && <span className="sb-tag busy">Posting now</span>}
+                    {starting && <span className="sb-tag busy">Starting</span>}
                     {!s.running && last?.outcome === 'failed' && <span className="sb-tag bad">Didn’t post</span>}
                     <span><Clock width={15} height={15} aria-hidden="true" />{scheduleWhen(s)}</span>
                   </span>
@@ -559,6 +576,7 @@ function Schedules({ state }) {
                     <dt>Last run</dt>
                     <dd>
                       {s.running ? 'Writing a post now…'
+                        : starting ? 'Starting a run now…'
                         : last ? `${LAST_RUN[last.outcome] || last.outcome} ${ago(last.at)}${last.detail ? `: ${last.detail}` : ''}`
                           : 'Hasn’t posted yet'}
                     </dd>
@@ -568,6 +586,14 @@ function Schedules({ state }) {
                     <pre>{s.instructions}</pre>
                   </div>
                   <div className="sb-sched-actions">
+                    {!paused && (
+                      <button type="button" className="sb-small" disabled={s.running || starting}
+                        title="Writes and posts it once right away. Its schedule stays the same."
+                        onClick={() => runNow(s.id)}>
+                        <Play width={16} height={16} aria-hidden="true" />
+                        {starting ? 'Starting…' : s.running ? 'Posting now…' : 'Run now'}
+                      </button>
+                    )}
                     <button type="button" className="sb-small" onClick={() => toggle(s.id)}>
                       {paused ? 'Resume' : 'Pause'}
                     </button>
@@ -867,7 +893,7 @@ export default function App({ token, appId }) {
               your Möbius on your AI plan and goes to the channel where it was asked for, to another
               channel the bot is in that the person asking belongs to, or as a direct message to one
               person who may use the bot (only people with full access can message someone else). A
-              schedule can also run just once, like a reminder. Every schedule can only search
+              schedule can run hourly, at a set time on selected days, or just once. Every schedule can only search
               the web until you give it full access below. It waits while the person who set it up
               can’t use the bot. You get a notification when one is added or fails.
             </p>

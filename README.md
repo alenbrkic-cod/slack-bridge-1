@@ -34,6 +34,7 @@ for a one-off answer.
   as written so far, marked ⏳ Still working…) and is edited every few
   seconds. Suggestion, schedule and note blocks never show half-written.
 - When the agent finishes, that message becomes its closing answer, as Slack Markdown.
+  A turn that ends with no reply, attachment, or card leaves no placeholder.
   Each Markdown table in it is sent as Slack's own table block with every
   column wrapping, so long cells continue on new lines instead of running off
   the side of the thread (one table a message; a table over Slack's limits of
@@ -422,7 +423,9 @@ what's new in AI here") or a one-time reminder. The agent sets it up and the own
 notification. Each run starts a fresh chat that sees only the instructions,
 the date and its previous post.
 
-- **Once, or every week.** A schedule can also run just once, on a date
+- **Hourly, daily, or once.** Ask for “every hour” to run at the top of each
+  hour in your time zone, optionally only on selected weekdays. You can also
+  pick a fixed time on selected days or run just once, on a date
   ("remind me tomorrow at 10"). It is listed for a day after its moment, then
   removed.
 - **To one person.** A post can go to one person as a direct message from the
@@ -444,9 +447,28 @@ the date and its previous post.
   public pages, whoever set it up, because nobody reads it before it posts. The
   owner can give one schedule full access under **Scheduled tasks** (it then
   runs as the owner), and take it back.
+- **Editing.** Ask the bot from any channel or DM where you can use it, for
+  example, “For my AI releases schedule, only post significant releases.”
+  The schedule ID in its original confirmation also works. Only the person
+  who set it up can edit it. Change its title, instructions or timing, or move
+  it to another channel or to a direct message, without changing its pause or
+  access settings. A move is checked with Slack the same way as a new schedule
+  (only someone with Full access can send to anyone but themselves), and the
+  owner's notification says where it moved from. A Full access schedule
+  can only be edited while its creator has Full access in Slack Bridge. An
+  edit applies to future runs; a post already being written keeps its original
+  settings, and moving today's time later after it already posted today posts
+  it again at the new time. A one-time reminder cannot be edited once its
+  moment has passed. The confirmation repeats the schedule's new timing.
 - **Stopping.** Pause or Delete in the window, or ask the bot in Slack. Only
   the person who set a schedule up, or someone with Full access, can stop it
   from Slack. A post being written when it is stopped is never posted.
+- **Run now.** The window's Run now writes and posts a schedule once right
+  away, with its usual access, without changing when it runs next. The bridge
+  picks the press up within half a minute and runs each press once; a press
+  while the schedule is paused or already posting, or one the bridge only sees
+  more than 30 minutes later, is dropped. Running a one-time post early counts
+  as its run, so it isn't sent again at its moment.
 - **When its creator loses access.** While the person who set it up is blocked
   or no longer let in, the schedule waits instead of posting, and the owner
   hears once. It posts again if they get access back.
@@ -485,10 +507,10 @@ more per **Show more**; the bridge keeps the latest 100.
 
 **Scheduled tasks** lists each schedule as one row: its title and when it runs
 (in the viewer's own clock and language, naming the time zone only when it
-differs from theirs), with tags for Paused, Posting now and Didn't post. Tabs
+differs from theirs), with tags for Paused, Starting, Posting now and Didn't post. Tabs
 filter All tasks, Active and Paused. Pressing a row opens where it posts, who
 set it up, its access, how the last run went, the instructions, and the
-Pause, full-access, Delete and Last run controls.
+Run now, Pause, full-access, Delete and Last run controls.
 
 **Your Möbius chat list** (under Settings) chooses which of the bridge's chats
 show in the owner's chat list: Slack conversations (threads, approved tasks and

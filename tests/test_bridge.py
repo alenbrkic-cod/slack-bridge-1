@@ -211,6 +211,23 @@ def test_reply_is_the_text_after_the_last_tool_step():
   assert core.finished_reply(chat, 100, {"a"}) is None     # already posted
 
 
+def test_silent_channel_turn_finishes_without_a_placeholder(tmp_path):
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+
+  async def flow():
+    await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> status?",
+                        ts="1.0", channel="CDEV"))
+    api.answer("chat-1", "  ")
+    await settle(b)
+
+  asyncio.run(flow())
+  thread = b.state.threads["slack:T1:CDEV:1.0"]
+  assert not api.posts() and not thread["watching"] and thread["pending"] == []
+  assert thread["posted"] == ["a1"]
+  assert any(m == "reactions.remove" for m, _ in api.calls)
+
+
 def test_quiet_stops_owed_replies_and_survives_reconnect_but_allows_mentions(tmp_path):
   api, b = make(tmp_path)
   api.thread_reply_settings = {"require_mention": False}
@@ -285,7 +302,7 @@ def test_a_turn_parked_for_memory_answers_slack_once_it_resumes(tmp_path):
   assert [p["blocks"][0]["text"] for p in api.posts()] == ["All green."]
 
 
-def test_a_pause_that_never_resumes_still_reports_no_answer(tmp_path):
+def test_a_pause_that_never_resumes_still_reports_failure(tmp_path):
   api, b = make(tmp_path)
   b.bot_user = BOT
 
@@ -295,7 +312,7 @@ def test_a_pause_that_never_resumes_still_reports_no_answer(tmp_path):
     await asyncio.wait_for(settle(b), bridge.NO_ANSWER_SECONDS + 2)   # stops waiting, as before 0.5.1
 
   asyncio.run(flow())
-  assert [p["blocks"][0]["text"] for p in api.posts()] == ["(no written answer)"]
+  assert [p["blocks"][0]["text"] for p in api.posts()] == ["Möbius couldn't finish this request. [Open in Möbius](https://m.example/shell/?chat=chat-1)"]
   assert not b.state.threads["slack:T1:DANA:7.0"]["watching"]
 
 
@@ -331,6 +348,17 @@ def test_long_answers_split_under_slacks_limit():
 
 def test_mentions_are_named_and_the_bot_mention_dropped():
   assert core.clean_text(f"<@{BOT}> ask <@UANA> &amp; me", BOT, {"UANA": "ana"}) == "ask @ana & me"
+
+
+def test_slack_links_channels_and_broadcasts_read_as_typed():
+  pr = "https://github.com/mobius-os/app-openrouter/pull/1"
+  assert core.clean_text(f"<@{BOT}> review <{pr}|github.com/mobius-os/app-openrouter/pull/1>",
+                         BOT, {}) == f"review {pr}"
+  assert core.clean_text(f"see <{pr}> and <https://x.example/?a=1&amp;b=2|x.example/?a=1&amp;b=2>",
+                         BOT, {}) == f"see {pr} and https://x.example/?a=1&b=2"
+  assert core.clean_text(f"<{pr}|the PR> &lt;not a link&gt;", BOT, {}) == f"[the PR]({pr}) <not a link>"
+  assert core.clean_text("<mailto:a@b.co|a@b.co> in <#C1|dev> <!here> <!subteam^S1|@devs>",
+                         BOT, {}) == "a@b.co in #dev @here @devs"
 
 
 # Access ---------------------------------------------------------------------
@@ -853,6 +881,52 @@ def test_review_completion_is_retried_after_slack_rejects_the_post(tmp_path, mon
   asyncio.run(b.deliver_review_completions())
   assert len(api.posts()) == 1
   assert b.state.data["review_completion_receipts"] == ["example"]
+
+
+@pytest.mark.parametrize("answer", [
+  bridge.SlackError("conversations.replies: thread_not_found"),
+  {"ok": True, "messages": [{"ts": "2.1", "subtype": "tombstone", "text": "This message was deleted."}]},
+])
+def test_review_completion_for_a_deleted_thread_is_settled_without_a_channel_post(tmp_path, monkeypatch, answer):
+  # Slack posts a reply to a deleted root as a new channel message, so the
+  # notice must not be sent at all once its thread is gone.
+  api, b = make(tmp_path)
+  b.state.threads.update({
+    "gone": {"chat_id": "gone", "channel": "CDEV", "thread_ts": "2.1"},
+    "live": {"chat_id": "live", "channel": "CDEV", "thread_ts": "2.2"},
+  })
+  row = {"key": "gone-review", "chat_id": "gone", "pr": "team/repo#3",
+         "verdict": "REQUEST_CHANGES", "url": "https://github.com/team/repo/pull/3#pullrequestreview-1"}
+  monkeypatch.setattr(api, "request", lambda *a, **k: (200, {}, json.dumps({"completions": [
+    row, {**row, "key": "live-review", "chat_id": "live"}]}).encode()))
+  slack = api.slack
+  def replies(method, params=None, **kw):
+    if method == "conversations.replies" and params["ts"] == "2.1":
+      if isinstance(answer, Exception):
+        raise answer
+      return answer
+    return slack(method, params, **kw)
+  monkeypatch.setattr(api, "slack", replies)
+  asyncio.run(b.deliver_review_completions())
+  [post] = api.posts()
+  assert post["thread_ts"] == "2.2"
+  assert b.state.data["review_completion_receipts"] == ["gone-review", "live-review"]
+
+
+def test_review_completion_waits_when_the_thread_check_is_rate_limited(tmp_path, monkeypatch):
+  api, b = make(tmp_path)
+  b.state.threads["thread"] = {"chat_id": "asked", "channel": "CDEV", "thread_ts": "2.1"}
+  row = {"key": "example", "chat_id": "asked", "pr": "team/repo#3",
+         "verdict": "COMMENT", "url": "https://github.com/team/repo/pull/3#pullrequestreview-1"}
+  monkeypatch.setattr(api, "request", lambda *a, **k: (200, {}, json.dumps({"completions": [row]}).encode()))
+  slack = api.slack
+  def limited(method, params=None, **kw):
+    if method == "conversations.replies":
+      raise bridge.SlackError("ratelimited")
+    return slack(method, params, **kw)
+  monkeypatch.setattr(api, "slack", limited)
+  asyncio.run(b.deliver_review_completions())
+  assert api.posts() == [] and b.state.data["review_completion_receipts"] == []
 
 
 @pytest.mark.parametrize("text, expected", [

@@ -711,3 +711,13 @@ def test_button_names_are_optional_trimmed_and_ignored_when_not_text():
   assert all(len(e["text"]["text"]) <= 75 for e in actions["elements"])
   _, [plain] = core.apply_suggest_blocks(suggest_block(), core.FULL, lambda: "s2", 9)
   assert "labels" not in plain
+
+
+def test_an_approval_card_links_to_moebius_and_a_suggestion_does_not():
+  item = {"id": "a1", "task": "Send the report", "person": {"name": "Ana"}}
+  [note] = [b for b in core.card_blocks(core.APPROVAL, item, "https://m.example/shell/?app=12")
+            if b["type"] == "context"]
+  assert "<https://m.example/shell/?app=12|Open in Möbius>" in note["elements"][0]["text"]
+  [plain] = [b for b in core.card_blocks(core.SUGGESTION, {"id": "s1", "action": "x"})
+             if b["type"] == "context"]
+  assert "Open in Möbius" not in plain["elements"][0]["text"]
