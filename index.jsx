@@ -428,7 +428,12 @@ function useSchedules() {
       setError('Couldn’t read the schedules. They will reload shortly.')
     }
   }, [])
-  const save = useCallback(async (next) => {
+  const save = useCallback(async (choice) => {
+    // Drop Run now presses for schedules that are gone, such as a one-time
+    // post the bridge removed a day after its moment, so the file never grows.
+    const ids = new Set(list.map((s) => s.id))
+    const runNow = Object.fromEntries(Object.entries(choice.run_now || {}).filter(([id]) => ids.has(id)))
+    const next = { ...choice, run_now: runNow }
     try {
       await window.mobius.storage.set(SCHEDULE_OWNER, next)
       setChoices(next)
@@ -436,7 +441,7 @@ function useSchedules() {
     } catch {
       setError('Couldn’t save that change. Try again.')
     }
-  }, [])
+  }, [list])
   return { list, choices, error, reload, save }
 }
 
