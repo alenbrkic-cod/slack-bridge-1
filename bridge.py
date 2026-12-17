@@ -1541,7 +1541,9 @@ class Bridge:
                       INTEGRATIONS_LIMIT_UNAVAILABLE if kept else
                       "Möbius couldn't take this request right now. Please try again shortly.")
       return
-    thread.setdefault("pending", []).append({"ts": msg.ts})
+    thread.setdefault("pending", []).append({
+      "ts": msg.ts, "cid": cid, "user": msg.user,
+    })
     if "people" in thread and msg.user not in thread["people"]:
       thread["people"].append(msg.user)
     # Who asked last and where: a schedule set up in this turn posts there.
@@ -1653,7 +1655,7 @@ class Bridge:
                             + self.link_suffix(chat_id))
           return
         continue
-      text = await self.apply_schedule_blocks(thread, reply.text)
+      text = await self.apply_schedule_blocks(thread, reply.text, request_cid=reply.request_cid)
       text = await self.apply_memory_blocks(thread, text)
       text, asked = await self.apply_ask_blocks(thread, text)
       text, suggested = self.apply_suggest_blocks(scope, thread, text)
@@ -1809,7 +1811,27 @@ class Bridge:
   def schedule_run(self, sid: str) -> dict:
     return self.state.data["schedule_runs"].setdefault(sid, {})
 
-  async def apply_schedule_blocks(self, thread: dict, text: str) -> str:
+  async def schedule_editor(self, thread: dict, request_cid: str) -> core.ScheduleEditor | None:
+    """Bind the edit to an actual Slack sender, never to the last person in a
+    shared thread or to the approver of a different action."""
+    request = next((p for p in thread.get("pending") or [] if request_cid
+                    and p.get("cid") == request_cid), None)
+    if thread.get("approval") or not request or not request.get("user"):
+      return None
+    uid = request["user"]
+    user = await self.user(uid)
+    decisions = await self.access()
+    asked = (self.state.data.get("requests") or {}).get(uid) or {}
+    policy = core.decide_access(user, decisions, bool(asked) and not asked.get("resolved"), team=self.team_id)
+    if not policy.allowed or await self.reset_pending():
+      return None
+    choices = await self.owner_schedule_choices()
+    if choices is None:
+      return None
+    level = core.FULL if policy.level == thread.get("level") == core.FULL else core.LIMITED
+    return core.ScheduleEditor(uid, level, choices, core.display_name(user))
+
+  async def apply_schedule_blocks(self, thread: dict, text: str, *, request_cid: str = "") -> str:
     """Carry out the schedule blocks in an answer before it reaches Slack."""
     if "mobius-schedule" not in text:
       return text
@@ -1827,9 +1849,15 @@ class Bridge:
     targets = {raw: await self.schedule_target(raw, origin.user)
                for raw in core.requested_channels(text)}
     people = {raw: await self.schedule_person(raw, origin) for raw in core.requested_people(text)}
+    editor = None
+    if core.requested_schedule_edit(text):
+      try:
+        editor = await self.schedule_editor(thread, request_cid)
+      except (SlackError, OSError):
+        pass  # An unverifiable sender or owner decision cannot authorize an edit.
     text, schedules, changes = core.apply_schedule_blocks(
       text, origin, self.schedules, lambda: uuid.uuid4().hex[:8], int(time.time() * 1000),
-      targets, people)
+      targets, people, editor=editor)
     if not changes:
       return text
     self.state.data["schedules"] = schedules
@@ -1838,14 +1866,16 @@ class Bridge:
       if change.kind == "removed":
         self.state.data["schedule_runs"].pop(item["id"], None)
         self.stop_schedule_task(item["id"])
-      self.state.log(name=origin.user_name, where=origin.where, outcome=f"schedule {change.kind}",
+      actor = editor.name if change.kind == "edited" else origin.user_name
+      self.state.log(name=actor, where=origin.where, outcome=f"schedule {change.kind}",
                      detail=f"{item['title']}: {core.describe_when(item)}")
     self.state.save()
     await self.publish_schedules()
     for change in changes:
       item = change.schedule
-      verb = "scheduled" if change.kind == "added" else "stopped"
-      body = f"{origin.user_name} {verb} “{item['title']}” in {item.get('where')}"
+      verb = {"added": "scheduled", "edited": "edited", "removed": "stopped"}[change.kind]
+      actor = editor.name if change.kind == "edited" else origin.user_name
+      body = f"{actor} {verb} “{item['title']}” in {item.get('where')}"
       if change.kind == "added" and change.elsewhere:
         body += f" (from {item.get('asked_where')})"
       body += f": {core.describe_when(item)}." if change.kind == "added" else "."
@@ -2065,8 +2095,11 @@ class Bridge:
         self.stop_schedule_task(sid)  # a post being written is never posted
       self.state.save()
       await self.publish_schedules()
-    for item in self.schedules:
-      sid = item["id"]
+    for sid in [item["id"] for item in self.schedules]:
+      # Publishing another schedule's status can yield to a Slack edit.
+      item = next((s for s in self.schedules if s["id"] == sid), None)
+      if item is None:
+        continue
       task = self.schedule_tasks.get(sid)
       if task and not task.done():
         continue  # it checks the owner's choices again just before posting

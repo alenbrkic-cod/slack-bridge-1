@@ -444,6 +444,14 @@ the date and its previous post.
   public pages, whoever set it up, because nobody reads it before it posts. The
   owner can give one schedule full access under **Scheduled tasks** (it then
   runs as the owner), and take it back.
+- **Editing.** DM the bot or @mention it in any channel where you can use it.
+  For example, “For my AI releases schedule, only post significant releases.”
+  The schedule ID in its original confirmation also works. Only the person
+  who set it up can edit it. Change its title, instructions or timing without
+  moving it or changing its pause or access settings. A Full access schedule
+  can only be edited while its creator has Full access in Slack Bridge. An
+  edit applies to future runs; a post already being written keeps its original
+  settings. A one-time reminder cannot be edited once its moment has passed.
 - **Stopping.** Pause or Delete in the window, or ask the bot in Slack. Only
   the person who set a schedule up, or someone with Full access, can stop it
   from Slack. A post being written when it is stopped is never posted.

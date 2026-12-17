@@ -230,9 +230,17 @@ conversation, or their Slack user id); the bridge accepts it only when that \
 person may use the bot, and only someone with full access may send to anyone \
 but themselves. The post itself should then speak to that person; the bridge \
 adds who set it up. \
-To stop one, use {{"action": "remove", "id": "<id>"}}, from where it posts or \
-where it was set up; only the person who set it up, or someone with full \
-access, can stop it. {schedule_list}
+To edit your own schedule from any channel or DM, use \
+{{"action": "edit", "id": "<id>", "instructions": "New instructions"}}. If \
+you don't have its ID, use "schedule": "<existing title>" instead of "id". \
+Send only the fields the person asked to change: title, instructions, time, \
+tz, and either days or date. Confirm which schedule they mean if it's \
+ambiguous. The edit keeps the destination and the owner's pause and access \
+settings. Don't show previous instructions or the destination in this \
+thread, and don't create a replacement. To stop one, use \
+{{"action": "remove", "id": "<id>"}}, from where it posts or where it was set \
+up; only the person who set it up, or someone with full access, can stop it. \
+{schedule_list}
 - The bridge replaces the block with a confirmation (or the reason it was \
 refused) before your reply reaches Slack, so add at most one plain sentence \
 of your own. If what or when is unclear, ask first instead.
@@ -899,6 +907,7 @@ class Reply:
   text: str
   asks_owner: bool
   files: tuple = ()  # ({"name", "size", "mime_type"}, ...) in the order made
+  request_cid: str = ""  # bridge-issued correlation ID, never taken from message text
 
 
 def reply_files(blocks: list) -> tuple:
@@ -955,7 +964,16 @@ def finished_reply(chat: dict, since_ms: int, posted: set[str]) -> Reply | None:
   text = "\n\n".join(t.strip() for t in tail if t.strip())
   if not text:
     text = (message.get("content") or "").strip()
-  return Reply(mid, text, asks, reply_files(blocks))
+  # A newer user message is not the author of an older reply.
+  before_answer = False
+  request_cid = ""
+  for earlier in reversed(chat.get("messages") or []):
+    if before_answer and earlier.get("role") == "user":
+      request_cid = earlier.get("cid") or ""
+      break
+    if earlier is message:
+      before_answer = True
+  return Reply(mid, text, asks, reply_files(blocks), request_cid=request_cid)
 
 
 # Owner-only approval cards --------------------------------------------------------
@@ -1422,7 +1440,7 @@ class ScheduleTarget:
 
 @dataclass(frozen=True)
 class ScheduleChange:
-  kind: str        # "added" or "removed"
+  kind: str        # "added", "edited", or "removed"
   schedule: dict
 
   @property
@@ -1572,6 +1590,26 @@ def _check_add(cmd: dict, origin: ScheduleOrigin, schedules: list, new_id: str,
     if target.to.get("id") != origin.user and origin.level != FULL:
       raise ValueError("only someone with full access can send direct messages to other people")
     channel, where, to = target.channel, target.where, dict(target.to)
+  fields = _schedule_fields(cmd, now_ms)
+  if len(schedules) >= MAX_SCHEDULES:
+    raise ValueError(f"there are already {MAX_SCHEDULES} schedules; remove one first")
+  schedule = {
+    **fields, "id": new_id, "channel": channel, "where": where,
+    "asked_in": origin.channel, "asked_where": origin.where,
+    "created_by": {"id": origin.user, "name": origin.user_name},
+    "created_at": now_ms // 1000, "since": now_ms,
+  }
+  if to:
+    schedule["to"] = to
+  return schedule
+
+
+SCHEDULE_TIMING_FIELDS = ("days", "date", "time", "tz")
+SCHEDULE_EDIT_FIELDS = {"title", "instructions", *SCHEDULE_TIMING_FIELDS}
+
+
+def _schedule_fields(cmd: dict, now_ms: int) -> dict:
+  """Normalize the editable fields for both new and existing schedules."""
   instructions = str(cmd.get("instructions") or "").strip()
   if not instructions:
     raise ValueError("it has no instructions")
@@ -1601,27 +1639,50 @@ def _check_add(cmd: dict, origin: ScheduleOrigin, schedules: list, new_id: str,
       if isinstance(d, bool) or not isinstance(d, int) or not 1 <= d <= 7:
         raise ValueError("days must list weekdays 1 (Monday) to 7 (Sunday)")
       days.add(d)
-  if len(schedules) >= MAX_SCHEDULES:
-    raise ValueError(f"there are already {MAX_SCHEDULES} schedules; remove one first")
   title = " ".join(str(cmd.get("title") or "").split())[:80] or instructions.split("\n")[0][:60]
-  schedule = {
-    "id": new_id, "title": title, "instructions": instructions,
-    "days": sorted(days), "time": f"{int(match.group(1)):02d}:{match.group(2)}",
-    "tz": str(cmd["tz"]), "channel": channel, "where": where,
-    "asked_in": origin.channel, "asked_where": origin.where,
-    "created_by": {"id": origin.user, "name": origin.user_name},
-    "created_at": now_ms // 1000, "since": now_ms,
-  }
+  schedule = {"title": title, "instructions": instructions, "days": sorted(days),
+              "time": f"{int(match.group(1)):02d}:{match.group(2)}", "tz": str(cmd["tz"])}
   if once is not None:
     schedule["date"] = once.isoformat()
-  if to:
-    schedule["to"] = to
   return schedule
+
+
+def _edited_schedule(found: dict, patch: dict, now_ms: int) -> dict:
+  if not patch or patch.keys() - SCHEDULE_EDIT_FIELDS:
+    raise ValueError("change only the title, instructions, time, time zone, days or date")
+  if "days" in patch and "date" in patch:
+    raise ValueError("give either recurring days or a one-time date, not both")
+  if _one_day(found) is not None and latest_slot(found, now_ms / 1000) is not None:
+    raise ValueError("the one-time reminder's scheduled moment has already passed")
+  candidate = {**found, **patch}
+  if "days" in patch:
+    candidate.pop("date", None)
+  fields = _schedule_fields(candidate, now_ms)
+  edited = {**found, **fields}
+  if "date" not in fields:
+    edited.pop("date", None)
+  if any(edited.get(key) != found.get(key) for key in SCHEDULE_TIMING_FIELDS):
+    # A new cadence must not make an earlier slot newly due.
+    edited["since"] = now_ms
+  return edited
+
+
+def requested_schedule_edit(text: str) -> bool:
+  return any(cmd.get("action") == "edit" for cmd in _blocks(text))
+
+
+@dataclass(frozen=True)
+class ScheduleEditor:
+  """The sender of this exact Slack request and the owner's current choices."""
+  user: str
+  level: str
+  owner_choices: dict
+  name: str = ""
 
 
 def apply_schedule_blocks(text: str, origin: ScheduleOrigin, schedules: list,
                           new_id, now_ms: int, targets: dict | None = None,
-                          people: dict | None = None
+                          people: dict | None = None, *, editor: ScheduleEditor | None = None
                           ) -> tuple[str, list, list[ScheduleChange]]:
   """Carry out every schedule block in an agent's reply.
 
@@ -1654,6 +1715,35 @@ def apply_schedule_blocks(text: str, origin: ScheduleOrigin, schedules: list,
       posting = "here" if schedule["channel"] == origin.channel else f"in {schedule['where']}"
       return (f"🗓️ Scheduled *{schedule['title']}*: {describe_when(schedule)}, posting {posting}. "
               f"(id `{schedule['id']}`)")
+    if action == "edit":
+      if editor is None:
+        return ("⚠️ No schedule was changed: I couldn't verify the editor or the owner's settings. "
+                "Try the edit in a new message.")
+      wanted = str(cmd.get("id") or "").strip()
+      title = " ".join(str(cmd.get("schedule") or "").split()).casefold()
+      deleted = editor.owner_choices.get("deleted") or []
+      matches = [(i, s) for i, s in enumerate(current)
+                 if editor.user and editor.user == (s.get("created_by") or {}).get("id")
+                 and s.get("id") not in deleted and (
+                   s.get("id") == wanted if wanted else title and s.get("title", "").casefold() == title)]
+      if not matches:
+        return "⚠️ No schedule you created matches. Use its exact title or ID."
+      if len(matches) > 1:
+        return "⚠️ More than one of your schedules has that title. Use the schedule ID."
+      index, found = matches[0]
+      if found["id"] in (editor.owner_choices.get("full") or []) and editor.level != FULL:
+        return ("⚠️ No schedule was changed: editing a Full access schedule requires "
+                "Full access in Slack Bridge.")
+      try:
+        edited = _edited_schedule(found, {k: v for k, v in cmd.items()
+                                          if k not in {"action", "id", "schedule"}}, now_ms)
+      except ValueError as exc:
+        return f"⚠️ No schedule was changed: {exc}."
+      if edited == found:
+        return "The schedule already matches those details. Nothing changed."
+      current[index] = edited
+      changes.append(ScheduleChange("edited", edited))
+      return "🗓️ Updated your schedule in place. Its posting destination and access are unchanged."
     if action == "remove":
       wanted = str(cmd.get("id") or "")
       found = next((s for s in current if s.get("id") == wanted), None)
@@ -1671,7 +1761,7 @@ def apply_schedule_blocks(text: str, origin: ScheduleOrigin, schedules: list,
       current.remove(found)
       changes.append(ScheduleChange("removed", found))
       return f"🗑️ Stopped *{found['title']}*. It won't post again."
-    return "⚠️ Nothing was scheduled: the action must be add or remove."
+    return "⚠️ Nothing was scheduled: the action must be add, edit or remove."
 
   cleaned = _SCHEDULE_FENCE.sub(handle, text)
   return re.sub(r"\n{3,}", "\n\n", cleaned).strip(), current, changes
