@@ -456,10 +456,14 @@ the date and its previous post.
   (only someone with Full access can send to anyone but themselves), and the
   owner's notification says where it moved from. A Full access schedule
   can only be edited while its creator has Full access in Slack Bridge, and so
-  can one that sends direct messages to someone other than its creator. An edit applies to future runs; a post already being written keeps its original
-  settings, and moving today's time later after it already posted today posts
-  it again at the new time. A one-time reminder cannot be edited once its
-  moment has passed. The confirmation repeats the schedule's new timing.
+  can one that sends direct messages to someone other than its creator. An
+  edit is made only when every message the bot is still answering in that
+  thread came from the schedule's creator; if someone else wrote in the
+  meantime, ask again after the answer. An edit applies to future runs; a
+  post already being written keeps its original settings, and moving today's
+  time later after it already posted today posts it again at the new time.
+  A one-time reminder cannot be edited once its moment has passed. The
+  confirmation repeats the schedule's new timing.
 - **Stopping.** Pause or Delete in the window, or ask the bot in Slack. Only
   the person who set a schedule up, or someone with Full access, can stop it
   from Slack. A post being written when it is stopped is never posted.

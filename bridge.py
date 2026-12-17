@@ -1855,6 +1855,10 @@ class Bridge:
     if thread.get("approval") or not request or not request.get("user"):
       return None
     uid = request["user"]
+    # Möbius splits a turn when someone writes mid-answer, so the answer is
+    # credited to whoever spoke last. Edit only when one person asked it all.
+    if any(p.get("user") != uid for p in thread.get("pending") or []):
+      return None
     policy = await self.policy(uid, await self.user(uid))
     if not policy.access.allowed or policy.problem:
       return None

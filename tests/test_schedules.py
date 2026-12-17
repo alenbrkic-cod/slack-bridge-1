@@ -1001,27 +1001,49 @@ def test_edit_from_a_dm_keeps_the_original_channel_history_and_owner_settings(tm
   assert bridge.State(b.state.path).data["schedules"] == [updated]
 
 
-def test_another_person_joining_the_thread_cannot_lend_their_identity_to_an_edit(tmp_path):
+PEOPLE = {"ben": ("UBEN", "ben-request"), "ana": ("UANA", "ana-request")}
+
+
+@pytest.mark.parametrize("first, second", [("ben", "ana"), ("ana", "ben")])
+def test_another_person_writing_mid_answer_cannot_lend_their_identity_to_an_edit(tmp_path, first, second):
+  # Möbius splits a turn when a message joins mid-answer (Q1/A1/Q2/A2), so
+  # the answer that carries the edit follows whoever wrote last.
+  api, b = make(tmp_path)
+  item = add_schedule(b)
+  (_, first_cid), (_, second_cid) = PEOPLE[first], PEOPLE[second]
+  thread = {
+    "channel": "COTHER", "where": "#other", "level": core.FULL,
+    "asker": {"id": PEOPLE[second][0], "name": second},
+    "pending": [{"cid": PEOPLE[who][1], "user": PEOPLE[who][0], "name": who} for who in (first, second)],
+  }
+  api.users["UBEN"] = {**api.users["UANA"], "id": "UBEN"}
+  api.access = {"allowed": [{"id": uid, "name": uid} for uid in ("UANA", "UBEN")], "blocked": []}
+  answer = block({"action": "edit", "id": item["id"], "instructions": "Not agreed by ana alone."})
+  chat = {"messages": [
+    {"role": "user", "cid": first_cid},
+    {"role": "assistant", "id": "a1", "ts": 1, "content": "Looking at that schedule…"},
+    {"role": "user", "cid": second_cid},
+    {"role": "assistant", "id": "a2", "ts": 2, "content": answer},
+  ]}
+  reply = core.finished_reply(chat, 0, {"a1"})
+  assert reply.request_cid == second_cid
+  text = asyncio.run(b.apply_schedule_blocks(thread, reply.text, request_cid=reply.request_cid))
+  assert "No schedule was changed" in text and b.schedules == [item]
+  assert api.published() is None
+
+
+def test_the_creator_asking_twice_in_one_answer_may_still_edit(tmp_path):
   api, b = make(tmp_path)
   item = add_schedule(b)
   thread = {
     "channel": "COTHER", "where": "#other", "level": core.FULL,
     "asker": {"id": "UANA", "name": "ana"},
-    "pending": [{"cid": "ben-request", "user": "UBEN", "name": "ben"},
-                {"cid": "ana-request", "user": "UANA", "name": "ana"}],
+    "pending": [{"cid": "ana-1", "user": "UANA", "name": "ana"},
+                {"cid": "ana-2", "user": "UANA", "name": "ana"}],
   }
-  api.users["UBEN"] = {**api.users["UANA"], "id": "UBEN"}
-  api.access = {"allowed": [{"id": uid, "name": uid} for uid in ("UANA", "UBEN")], "blocked": []}
-  answer = block({"action": "edit", "id": item["id"], "instructions": "Not mine."})
-  chat = {"messages": [
-    {"role": "user", "cid": "ben-request"},
-    {"role": "assistant", "id": "a1", "ts": 1, "content": answer},
-    {"role": "user", "cid": "ana-request"},
-  ]}
-  reply = core.finished_reply(chat, 0, set())
-  text = asyncio.run(b.apply_schedule_blocks(thread, reply.text, request_cid=reply.request_cid))
-  assert "No schedule you created matches" in text and b.schedules == [item]
-  assert api.published() is None
+  answer = block({"action": "edit", "id": item["id"], "instructions": "Only big releases."})
+  text = asyncio.run(b.apply_schedule_blocks(thread, answer, request_cid="ana-2"))
+  assert "🗓️ Updated" in text and b.schedules[0]["instructions"] == "Only big releases."
 
 
 @pytest.mark.parametrize("access", [
