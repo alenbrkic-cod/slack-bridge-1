@@ -869,6 +869,24 @@ def test_edit_does_not_override_creator_or_owner_access(user, level, choices, ex
   assert expected in text and "AI releases" not in text and "#dev-team" not in text
 
 
+@pytest.mark.parametrize("cmd", [
+  {"instructions": "Changed."}, {"title": "Renamed"}, {"time": "10:00"},
+])
+def test_a_creator_now_limited_cannot_change_what_a_schedule_sends_someone_else(cmd):
+  _, schedules, _ = core.apply_schedule_blocks(
+    block({**DAILY, "to": "@Ben"}), FULL_ANA, [], lambda: "s1", 0, people={"@Ben": BEN})
+  text, updated, changes = edit({"id": "s1", **cmd}, schedules, level=core.LIMITED)
+  assert updated == schedules and changes == []
+  assert "only someone with full access can change a schedule that sends direct messages" in text
+  _, [mine], _ = core.apply_schedule_blocks(
+    block({**DAILY, "to": "@ana"}), FULL_ANA, [], lambda: "s1", 0, people={"@ana": core.ScheduleTarget(
+      channel="UANA", where="a direct message to ana", to={"id": "UANA", "name": "ana"})})
+  _, [own], [change] = edit({"id": "s1", **cmd}, [mine], level=core.LIMITED)
+  assert change.kind == "edited" and own["to"] == mine["to"]
+  _, [full], [change] = edit({"id": "s1", **cmd}, schedules, level=core.FULL)
+  assert change.kind == "edited" and full["to"] == schedules[0]["to"]
+
+
 @pytest.mark.parametrize("patch", [
   {"channel": "#unchecked"}, {"to": "UNCHECKED"}, {"since": 99}, {"full": True},
   {"time": "early"}, {"days": [0]}, {"date": "2026-12-01", "days": [2]},

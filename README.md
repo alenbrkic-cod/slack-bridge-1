@@ -455,8 +455,8 @@ the date and its previous post.
   access settings. A move is checked with Slack the same way as a new schedule
   (only someone with Full access can send to anyone but themselves), and the
   owner's notification says where it moved from. A Full access schedule
-  can only be edited while its creator has Full access in Slack Bridge. An
-  edit applies to future runs; a post already being written keeps its original
+  can only be edited while its creator has Full access in Slack Bridge, and so
+  can one that sends direct messages to someone other than its creator. An edit applies to future runs; a post already being written keeps its original
   settings, and moving today's time later after it already posted today posts
   it again at the new time. A one-time reminder cannot be edited once its
   moment has passed. The confirmation repeats the schedule's new timing.

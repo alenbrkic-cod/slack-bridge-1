@@ -1799,6 +1799,10 @@ def apply_schedule_blocks(text: str, origin: ScheduleOrigin, schedules: list,
       if found["id"] in (editor.owner_choices.get("full") or []) and editor.level != FULL:
         return ("⚠️ No schedule was changed: editing a Full access schedule requires "
                 "Full access in Slack Bridge.")
+      if (found.get("to") or {}).get("id") not in ("", None, editor.user) and editor.level != FULL:
+        # Adding one needs full access; so does changing what it keeps sending them.
+        return ("⚠️ No schedule was changed: only someone with full access can change a "
+                "schedule that sends direct messages to someone else.")
       # A null field means "unchanged", never "clear it": a cleared days list
       # would silently widen a weekdays-only schedule to every day.
       patch = {k: v for k, v in cmd.items()
