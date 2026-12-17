@@ -470,8 +470,10 @@ the date and its previous post.
 - **Run now.** The window's Run now writes and posts a schedule once right
   away, with its usual access, without changing when it runs next. The bridge
   picks the press up within half a minute and runs each press once; a press
-  while the schedule is paused or already posting, or one the bridge only sees
-  more than 30 minutes later, is dropped. Running a one-time post early counts
+  while the schedule is paused or already posting is dropped. A press waiting
+  when the bridge starts is dropped if it was made more than 30 minutes
+  earlier by the pressing device's clock; while the bridge is running, a
+  device's clock doesn't matter. Running a one-time post early counts
   as its run, so it isn't sent again at its moment.
 - **When its creator loses access.** While the person who set it up is blocked
   or no longer let in, the schedule waits instead of posting, and the owner

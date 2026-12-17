@@ -516,7 +516,11 @@ function Schedules({ state }) {
   }
   const runNow = (id) => {
     setConfirming('')
-    save({ ...choices, run_now: { ...choices.run_now, [id]: Date.now() } })
+    // Always above the last press, so a device whose clock is behind another's
+    // is never ignored; the running bridge doesn't judge a press by its time.
+    const seen = list.find((s) => s.id === id)?.run_now_seen || 0
+    const pressed = Math.max(Date.now(), (choices.run_now[id] || 0) + 1, seen + 1)
+    save({ ...choices, run_now: { ...choices.run_now, [id]: pressed } })
   }
   const setFull = (id, on) => {
     setConfirming('')

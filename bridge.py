@@ -721,6 +721,7 @@ class Bridge:
     self.watchers: dict[str, asyncio.Task] = {}
     self.inflight: set[asyncio.Task] = set()
     self.schedule_tasks: dict[str, asyncio.Task] = {}
+    self.schedules_checked = False  # a full schedule check has run since this bridge started
     self._users: dict[str, tuple[float, dict]] = {}
     self._people: tuple[float, list] | None = None  # (when, users.list members)
     self._channels: dict[str, tuple[float, str, bool]] = {}  # id -> (read at, name, shared outside)
@@ -2179,6 +2180,7 @@ class Bridge:
       run["slot"] = slot  # claimed before it starts, so it is never posted twice
       self.state.save()
       self.start_schedule_task(item)
+    self.schedules_checked = True
 
   async def take_run_now(self, item: dict, choices: dict, paused: bool, now: float) -> bool:
     """Start one extra run when the owner pressed Run now in the window. Each
@@ -2192,7 +2194,11 @@ class Bridge:
     if asked <= float(run.get("run_now") or 0):
       return False
     run["run_now"] = asked  # seen before anything else: one press is one run
-    late = now - asked / 1000 > core.SCHEDULE_CATCH_UP_SECONDS
+    # A new press seen after a full check was made since then, while this
+    # bridge ran, whatever the device's clock said. Only one waiting when it
+    # starts may be from while it was off, so only that one is timed by the
+    # press, which is the device's clock.
+    late = not self.schedules_checked and now - asked / 1000 > core.SCHEDULE_CATCH_UP_SECONDS
     if paused or run.get("pending") or late:
       self.state.log(where=item.get("where"), outcome="run now dropped",
                      detail=f"{item['title']}: " + ("it is paused" if paused else "it was already running"

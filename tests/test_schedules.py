@@ -1185,6 +1185,27 @@ def test_run_now_is_dropped_while_paused_or_when_seen_too_late(tmp_path, why):
   assert api.published()[0]["run_now_seen"] == int(pressed * 1000)  # the window stops showing Starting
 
 
+def test_a_press_seen_while_the_bridge_runs_is_taken_whatever_the_device_clock_said(tmp_path):
+  api, b = make(tmp_path)
+  item = add_schedule(b)
+  now = at("2026-11-30T14:00")
+
+  async def flow():
+    await b.tick_schedules(now=now)  # running, and has looked once already
+    behind = int((now - 2 * 3600) * 1000)  # the device's clock is two hours behind
+    api.owner_choices = {"run_now": {item["id"]: behind}}
+    await b.tick_schedules(now=now + 30)
+    await asyncio.sleep(0.02)
+    api.answer("chat-1", "Posted early.")
+    await finish_runs(b)
+    await b.tick_schedules(now=now + 60)  # still one press, one run
+    return behind
+
+  behind = asyncio.run(flow())
+  assert [p["blocks"][0]["text"] for p in api.posts()] == ["Posted early."]
+  assert api.published()[0]["run_now_seen"] == behind
+
+
 def test_running_a_one_time_post_early_does_not_send_it_again_at_its_moment(tmp_path):
   api, b = make(tmp_path)
   item = add_schedule(b, days=None, date="2026-12-02", time="10:00")
