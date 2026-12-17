@@ -207,7 +207,9 @@ your reply:
 
 - days are ISO weekdays (1 = Monday ... 7 = Sunday); time is 24-hour local \
 time in tz, an IANA zone. Use the owner's time zone unless the person names \
-another. At most once a day per schedule.
+another. For hourly runs, set "cadence": "hourly" and omit time and date; \
+it runs at the top of each local hour, on every day unless you include days. \
+Otherwise recurring schedules run once at the given time on each selected day.
 - instructions must stand alone: each run starts a fresh Möbius chat that sees \
 only them, the date, and its own previous post. Say what to research, what to \
 include and leave out, the format and length, and to answer "SKIP:" when there \
@@ -230,9 +232,21 @@ conversation, or their Slack user id); the bridge accepts it only when that \
 person may use the bot, and only someone with full access may send to anyone \
 but themselves. The post itself should then speak to that person; the bridge \
 adds who set it up. \
-To stop one, use {{"action": "remove", "id": "<id>"}}, from where it posts or \
-where it was set up; only the person who set it up, or someone with full \
-access, can stop it. {schedule_list}
+To edit your own schedule from any channel or DM, use \
+{{"action": "edit", "id": "<id>", "instructions": "New instructions"}}. If \
+you don't have its ID, use "schedule": "<existing title>" instead of "id". \
+Send only the fields the person asked to change: title, instructions, time, \
+tz, cadence, and either days or date. To switch to hourly, set cadence to \
+"hourly" without time; to switch back, set cadence to "daily" and supply a \
+time. To move it to post somewhere else, add "channel": "#name" or \
+"to": "@Name" to the edit, checked the same way as for a new schedule. \
+Confirm which schedule they mean if it's \
+ambiguous. The edit keeps the owner's pause and access settings, and the \
+destination unless you move it. Don't show previous instructions or the \
+current destination in this thread, and don't create a replacement. To stop one, use \
+{{"action": "remove", "id": "<id>"}}, from where it posts or where it was set \
+up; only the person who set it up, or someone with full access, can stop it. \
+{schedule_list}
 - The bridge replaces the block with a confirmation (or the reason it was \
 refused) before your reply reaches Slack, so add at most one plain sentence \
 of your own. If what or when is unclear, ask first instead.
@@ -817,16 +831,36 @@ def person(user: dict) -> dict:
 
 
 _MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
+# Slack's other angle-bracket markup: links, channels, @here and friends,
+# user groups and dates. Literal < and > arrive escaped, so any remaining
+# <...> is markup.
+_SLACK_MARKUP = re.compile(r"<([^<>|]*)(?:\|([^<>]*))?>")
+
+
+def _slack_markup(match: re.Match) -> str:
+  target, label = match.group(1), match.group(2)
+  if target.startswith("#"):  # <#C123|general>
+    return "#" + (label or target[1:])
+  if target.startswith("!"):  # <!here>, <!subteam^S1|@team>, <!date^…|fallback>
+    return label or "@" + target[1:].split("^")[0]
+  if target.startswith("mailto:"):
+    return label or target[len("mailto:"):]
+  bare = re.sub(r"^[a-z][a-z0-9+.-]*://", "", target).rstrip("/")
+  if not label or label.rstrip("/") in (target.rstrip("/"), bare):
+    return target  # Slack's own auto-link label adds nothing
+  return f"[{label}]({target})"
 
 
 def clean_text(text: str, bot_user: str, names: dict[str, str]) -> str:
-  """Drop the bot's own mention and name the other people mentioned."""
+  """Turn Slack markup into plain text: drop the bot's own mention, name the
+  other people mentioned, and show links, channels and @here as written."""
   def replace(match: re.Match) -> str:
     uid = match.group(1)
     if uid == bot_user:
       return ""
     return "@" + names.get(uid, uid)
   cleaned = _MENTION.sub(replace, text)
+  cleaned = _SLACK_MARKUP.sub(_slack_markup, cleaned)
   cleaned = cleaned.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
   return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
@@ -899,6 +933,8 @@ class Reply:
   text: str
   asks_owner: bool
   files: tuple = ()  # ({"name", "size", "mime_type"}, ...) in the order made
+  failed: bool = False
+  request_cid: str = ""  # bridge-issued correlation ID, never taken from message text
 
 
 def reply_files(blocks: list) -> tuple:
@@ -955,7 +991,17 @@ def finished_reply(chat: dict, since_ms: int, posted: set[str]) -> Reply | None:
   text = "\n\n".join(t.strip() for t in tail if t.strip())
   if not text:
     text = (message.get("content") or "").strip()
-  return Reply(mid, text, asks, reply_files(blocks))
+  # A newer user message is not the author of an older reply.
+  before_answer = False
+  request_cid = ""
+  for earlier in reversed(chat.get("messages") or []):
+    if before_answer and earlier.get("role") == "user":
+      request_cid = earlier.get("cid") or ""
+      break
+    if earlier is message:
+      before_answer = True
+  return Reply(mid, text, asks, reply_files(blocks),
+               failed=any(b.get("type") == "error" for b in blocks), request_cid=request_cid)
 
 
 # Owner-only approval cards --------------------------------------------------------
@@ -1422,8 +1468,9 @@ class ScheduleTarget:
 
 @dataclass(frozen=True)
 class ScheduleChange:
-  kind: str        # "added" or "removed"
+  kind: str        # "added", "edited", or "removed"
   schedule: dict
+  moved_from: str = ""  # an edit that changed where it posts: the old place
 
   @property
   def elsewhere(self) -> bool:
@@ -1464,26 +1511,27 @@ def _blocks(text: str) -> list:
   return out
 
 
-def requested_channels(text: str) -> list[str]:
-  """Every other channel an add block in this reply asks to post in, as
-  written; the bridge resolves each one with Slack before applying."""
+def _requested(text: str, field: str, action: str) -> list[str]:
   wanted = []
   for cmd in _blocks(text):
-    raw = str(cmd.get("channel") or "").strip()
-    if cmd.get("action") == "add" and raw and raw not in wanted:
+    raw = str(cmd.get(field) or "").strip()
+    if cmd.get("action") == action and raw and raw not in wanted:
       wanted.append(raw)
   return wanted
 
 
-def requested_people(text: str) -> list[str]:
-  """Every person an add block in this reply asks to send a direct message
-  to, as written; the bridge looks each one up with Slack before applying."""
-  wanted = []
-  for cmd in _blocks(text):
-    raw = str(cmd.get("to") or "").strip()
-    if cmd.get("action") == "add" and raw and raw not in wanted:
-      wanted.append(raw)
-  return wanted
+def requested_channels(text: str, action: str = "add") -> list[str]:
+  """Every other channel an ``action`` block in this reply asks to post in,
+  as written; the bridge resolves each one with Slack before applying. An add
+  is checked for its asker, an edit for the sender who asked for the edit."""
+  return _requested(text, "channel", action)
+
+
+def requested_people(text: str, action: str = "add") -> list[str]:
+  """Every person an ``action`` block in this reply asks to send a direct
+  message to, as written; the bridge looks each one up with Slack before
+  applying."""
+  return _requested(text, "to", action)
 
 
 _PERSON_LINK = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
@@ -1535,6 +1583,10 @@ def describe_when(schedule: dict) -> str:
   if day is not None:
     return f"once on {WEEKDAYS[day.isoweekday() - 1]} {day.day} {day:%b %Y} at {schedule.get('time')} ({schedule.get('tz')})"
   days = sorted(set(schedule.get("days") or []))
+  if schedule.get("cadence") == "hourly":
+    on = ("every hour" if days == list(range(1, 8)) else
+          "every hour on " + ", ".join(WEEKDAYS[d - 1] for d in days))
+    return f"{on} ({schedule.get('tz')})"
   if days == [1, 2, 3, 4, 5, 6, 7]:
     on = "every day"
   elif days == [1, 2, 3, 4, 5]:
@@ -1551,34 +1603,69 @@ def _zone(name) -> ZoneInfo | None:
     return None
 
 
-def _check_add(cmd: dict, origin: ScheduleOrigin, schedules: list, new_id: str,
-               now_ms: int, targets: dict, people: dict) -> dict:
-  """A complete schedule from an add request, or ValueError saying why not."""
-  channel, where, to = origin.channel, origin.where, None
+def _requested_destination(cmd: dict, user: str, level: str, targets: dict,
+                           people: dict) -> tuple[str, str, dict | None] | None:
+  """The (channel, where, to) a block's "channel" or "to" names, checked by
+  Slack for ``user``; None when it names neither, or ValueError saying why
+  it can't go there."""
   raw = str(cmd.get("channel") or "").strip()
   raw_to = str(cmd.get("to") or "").strip()
   if raw and raw_to:
     raise ValueError("it can go to a channel or to a person, not both")
   if raw:
     target = targets.get(raw)
-    if isinstance(target, ScheduleTarget):
-      channel, where = target.channel, target.where
-    else:
+    if not isinstance(target, ScheduleTarget):
       raise ValueError(target or f"{raw} couldn't be checked with Slack")
+    return target.channel, target.where, None
   if raw_to:
     target = people.get(raw_to)
     if not isinstance(target, ScheduleTarget) or not target.to:
       raise ValueError(target or f"{raw_to} couldn't be checked with Slack")
-    if target.to.get("id") != origin.user and origin.level != FULL:
+    if target.to.get("id") != user and level != FULL:
       raise ValueError("only someone with full access can send direct messages to other people")
-    channel, where, to = target.channel, target.where, dict(target.to)
+    return target.channel, target.where, dict(target.to)
+  return None
+
+
+def _check_add(cmd: dict, origin: ScheduleOrigin, schedules: list, new_id: str,
+               now_ms: int, targets: dict, people: dict) -> dict:
+  """A complete schedule from an add request, or ValueError saying why not."""
+  moved = _requested_destination(cmd, origin.user, origin.level, targets, people)
+  channel, where, to = moved or (origin.channel, origin.where, None)
+  fields = _schedule_fields(cmd, now_ms)
+  if len(schedules) >= MAX_SCHEDULES:
+    raise ValueError(f"there are already {MAX_SCHEDULES} schedules; remove one first")
+  schedule = {
+    **fields, "id": new_id, "channel": channel, "where": where,
+    "asked_in": origin.channel, "asked_where": origin.where,
+    "created_by": {"id": origin.user, "name": origin.user_name},
+    "created_at": now_ms // 1000, "since": now_ms,
+  }
+  if to:
+    schedule["to"] = to
+  return schedule
+
+
+SCHEDULE_TIMING_FIELDS = ("cadence", "days", "date", "time", "tz")
+SCHEDULE_EDIT_FIELDS = {"title", "instructions", *SCHEDULE_TIMING_FIELDS}
+
+
+def _schedule_fields(cmd: dict, now_ms: int) -> dict:
+  """Normalize the editable fields for both new and existing schedules."""
   instructions = str(cmd.get("instructions") or "").strip()
   if not instructions:
     raise ValueError("it has no instructions")
   if len(instructions) > MAX_INSTRUCTIONS:
     raise ValueError(f"its instructions are over {MAX_INSTRUCTIONS} characters")
+  cadence = cmd.get("cadence", "daily")
+  if cadence not in ("daily", "hourly"):
+    raise ValueError("cadence must be daily or hourly")
+  hourly = cadence == "hourly"
+  if hourly and (cmd.get("time") is not None or cmd.get("date") is not None):
+    raise ValueError("hourly schedules run at the top of the hour; omit time and date, "
+                     "or set cadence to daily to give it a time")
   match = _TIME.fullmatch(str(cmd.get("time") or "").strip())
-  if not match:
+  if not hourly and not match:
     raise ValueError("time must be 24-hour HH:MM")
   tz = _zone(cmd.get("tz"))
   if tz is None:
@@ -1601,27 +1688,64 @@ def _check_add(cmd: dict, origin: ScheduleOrigin, schedules: list, new_id: str,
       if isinstance(d, bool) or not isinstance(d, int) or not 1 <= d <= 7:
         raise ValueError("days must list weekdays 1 (Monday) to 7 (Sunday)")
       days.add(d)
-  if len(schedules) >= MAX_SCHEDULES:
-    raise ValueError(f"there are already {MAX_SCHEDULES} schedules; remove one first")
   title = " ".join(str(cmd.get("title") or "").split())[:80] or instructions.split("\n")[0][:60]
-  schedule = {
-    "id": new_id, "title": title, "instructions": instructions,
-    "days": sorted(days), "time": f"{int(match.group(1)):02d}:{match.group(2)}",
-    "tz": str(cmd["tz"]), "channel": channel, "where": where,
-    "asked_in": origin.channel, "asked_where": origin.where,
-    "created_by": {"id": origin.user, "name": origin.user_name},
-    "created_at": now_ms // 1000, "since": now_ms,
-  }
+  schedule = {"title": title, "instructions": instructions, "days": sorted(days), "tz": str(cmd["tz"])}
+  if hourly:
+    schedule["cadence"] = "hourly"
+  else:
+    schedule["time"] = f"{int(match.group(1)):02d}:{match.group(2)}"
   if once is not None:
     schedule["date"] = once.isoformat()
-  if to:
-    schedule["to"] = to
   return schedule
+
+
+def _edited_schedule(found: dict, patch: dict, now_ms: int) -> dict:
+  if patch.keys() - SCHEDULE_EDIT_FIELDS:
+    raise ValueError("change only the title, instructions, cadence, time, time zone, days, "
+                     "date, or where it posts")
+  if not patch:
+    return dict(found)
+  if "days" in patch and "date" in patch:
+    raise ValueError("give either recurring days or a one-time date, not both")
+  if _one_day(found) is not None and latest_slot(found, now_ms / 1000) is not None:
+    raise ValueError("the one-time reminder's scheduled moment has already passed")
+  candidate = {**found, **patch}
+  if "days" in patch:
+    candidate.pop("date", None)
+  if patch.get("cadence") == "hourly":
+    for key in ("time", "date"):
+      if key not in patch:
+        candidate.pop(key, None)
+    if not candidate.get("days") and "days" not in patch:
+      candidate.pop("days", None)
+  fields = _schedule_fields(candidate, now_ms)
+  edited = {**found, **fields}
+  for key in SCHEDULE_TIMING_FIELDS:
+    if key not in fields:
+      edited.pop(key, None)
+  if any(edited.get(key) != found.get(key) for key in SCHEDULE_TIMING_FIELDS):
+    # A new cadence must not make an earlier slot newly due.
+    edited["since"] = now_ms
+  return edited
+
+
+def requested_schedule_edit(text: str) -> bool:
+  return any(cmd.get("action") == "edit" for cmd in _blocks(text))
+
+
+@dataclass(frozen=True)
+class ScheduleEditor:
+  """The sender of this exact Slack request and the owner's current choices."""
+  user: str
+  level: str
+  owner_choices: dict
+  name: str = ""
 
 
 def apply_schedule_blocks(text: str, origin: ScheduleOrigin, schedules: list,
                           new_id, now_ms: int, targets: dict | None = None,
-                          people: dict | None = None
+                          people: dict | None = None, *, editor: ScheduleEditor | None = None,
+                          edit_targets: dict | None = None, edit_people: dict | None = None
                           ) -> tuple[str, list, list[ScheduleChange]]:
   """Carry out every schedule block in an agent's reply.
 
@@ -1633,8 +1757,11 @@ def apply_schedule_blocks(text: str, origin: ScheduleOrigin, schedules: list,
   ``requested_people(text)``. Someone can remove a schedule only from where
   it posts or where it was set up, and only their own unless they have full
   access; the person a schedule sends direct messages to may always stop it.
+  ``edit_targets`` and ``edit_people`` hold the same for edit blocks, checked
+  with Slack for ``editor`` (an edit may move a schedule to post elsewhere).
   """
   targets, people = targets or {}, people or {}
+  edit_targets, edit_people = edit_targets or {}, edit_people or {}
   current = list(schedules)
   changes: list[ScheduleChange] = []
 
@@ -1654,6 +1781,57 @@ def apply_schedule_blocks(text: str, origin: ScheduleOrigin, schedules: list,
       posting = "here" if schedule["channel"] == origin.channel else f"in {schedule['where']}"
       return (f"🗓️ Scheduled *{schedule['title']}*: {describe_when(schedule)}, posting {posting}. "
               f"(id `{schedule['id']}`)")
+    if action == "edit":
+      if editor is None:
+        return ("⚠️ No schedule was changed: I couldn't verify the editor or the owner's settings. "
+                "Try the edit in a new message.")
+      wanted = str(cmd.get("id") or "").strip()
+      title = " ".join(str(cmd.get("schedule") or "").split()).casefold()
+      deleted = editor.owner_choices.get("deleted") or []
+      matches = [(i, s) for i, s in enumerate(current)
+                 if editor.user and editor.user == (s.get("created_by") or {}).get("id")
+                 and s.get("id") not in deleted and (
+                   s.get("id") == wanted if wanted else title and s.get("title", "").casefold() == title)]
+      if not matches:
+        return "⚠️ No schedule you created matches. Use its exact title or ID."
+      if len(matches) > 1:
+        return "⚠️ More than one of your schedules has that title. Use the schedule ID."
+      index, found = matches[0]
+      if found["id"] in (editor.owner_choices.get("full") or []) and editor.level != FULL:
+        return ("⚠️ No schedule was changed: editing a Full access schedule requires "
+                "Full access in Slack Bridge.")
+      if (found.get("to") or {}).get("id") not in ("", None, editor.user) and editor.level != FULL:
+        # Adding one needs full access; so does changing what it keeps sending them.
+        return ("⚠️ No schedule was changed: only someone with full access can change a "
+                "schedule that sends direct messages to someone else.")
+      # A null field means "unchanged", never "clear it": a cleared days list
+      # would silently widen a weekdays-only schedule to every day.
+      patch = {k: v for k, v in cmd.items()
+               if k not in {"action", "id", "schedule", "channel", "to"} and v is not None}
+      try:
+        moved = _requested_destination(cmd, editor.user, editor.level, edit_targets, edit_people)
+        edited = _edited_schedule(found, patch, now_ms)
+      except ValueError as exc:
+        return f"⚠️ No schedule was changed: {exc}."
+      if moved is None and not patch:
+        return "⚠️ No schedule was changed: the edit named nothing to change."
+      moved_from = ""
+      if moved and (moved[0], moved[2]) != (found.get("channel"), found.get("to")):
+        channel, where, to = moved
+        edited.update(channel=channel, where=where)
+        edited.pop("to", None)
+        if to:
+          edited["to"] = to
+        moved_from = found.get("where") or "its old place"
+      if edited == found:
+        return "The schedule already matches those details. Nothing changed."
+      current[index] = edited
+      changes.append(ScheduleChange("edited", edited, moved_from))
+      if moved_from:
+        return (f"🗓️ Updated *{edited['title']}*: {describe_when(edited)}. It now posts in "
+                f"{edited['where']}; its access is unchanged.")
+      return (f"🗓️ Updated *{edited['title']}* in place: {describe_when(edited)}. "
+              "Its posting destination and access are unchanged.")
     if action == "remove":
       wanted = str(cmd.get("id") or "")
       found = next((s for s in current if s.get("id") == wanted), None)
@@ -1671,10 +1849,31 @@ def apply_schedule_blocks(text: str, origin: ScheduleOrigin, schedules: list,
       current.remove(found)
       changes.append(ScheduleChange("removed", found))
       return f"🗑️ Stopped *{found['title']}*. It won't post again."
-    return "⚠️ Nothing was scheduled: the action must be add or remove."
+    return "⚠️ Nothing was scheduled: the action must be add, edit or remove."
 
   cleaned = _SCHEDULE_FENCE.sub(handle, text)
   return re.sub(r"\n{3,}", "\n\n", cleaned).strip(), current, changes
+
+
+def _latest_hourly_slot(tz: ZoneInfo, days: set[int], now: float) -> float | None:
+  """Pick the newest real top-of-hour slot on an eligible local day."""
+  today = datetime.fromtimestamp(now, tz).date()
+  for back in range(8):
+    day = today - timedelta(days=back)
+    if day.isoweekday() not in days:
+      continue
+    slots = set()
+    for hour in range(24):
+      wall = datetime.combine(day, clock(hour))
+      for fold in (0, 1):
+        instant = wall.replace(tzinfo=tz, fold=fold).timestamp()
+        # A skipped wall hour does not round-trip. A repeated hour can give
+        # two different instants; each can only be claimed once by the runner.
+        if instant <= now and datetime.fromtimestamp(instant, tz).replace(tzinfo=None) == wall:
+          slots.add(instant)
+    if slots:
+      return max(slots)
+  return None
 
 
 def latest_slot(schedule: dict, now: float) -> float | None:
@@ -1683,6 +1882,8 @@ def latest_slot(schedule: dict, now: float) -> float | None:
   match = _TIME.fullmatch(str(schedule.get("time") or ""))
   days = {d for d in schedule.get("days") or [] if isinstance(d, int) and 1 <= d <= 7}
   once = _one_day(schedule)
+  if tz is not None and schedule.get("cadence") == "hourly" and days and once is None:
+    return _latest_hourly_slot(tz, days, now)
   if tz is None or not match or not (days or once):
     return None
   at = clock(int(match.group(1)), int(match.group(2)))
@@ -1738,6 +1939,23 @@ def one_time_over(schedule: dict, run: dict, now: float) -> bool:
     return False
   shown = max(slot, float((run.get("last") or {}).get("at") or 0))
   return now - shown > ONE_TIME_KEEP_SECONDS
+
+
+def one_time_slot(schedule: dict) -> float | None:
+  """The moment of a one-time schedule (past or future), or None for a
+  repeating one. Run now on a one-time post marks this moment done, so the
+  post that went out early is not sent a second time at its moment."""
+  once, tz = _one_day(schedule), _zone(schedule.get("tz"))
+  match = _TIME.fullmatch(str(schedule.get("time") or ""))
+  if once is None or tz is None or not match:
+    return None
+  return datetime.combine(once, clock(int(match.group(1)), int(match.group(2))), tz).timestamp()
+
+
+def run_now_asked(choices: dict, sid: str) -> float:
+  """When the owner last pressed Run now for a schedule (ms), or 0."""
+  asked = (choices.get("run_now") or {}).get(sid) if isinstance(choices.get("run_now"), dict) else None
+  return float(asked) if isinstance(asked, (int, float)) and not isinstance(asked, bool) else 0.0
 
 
 def post_text(schedule: dict, text: str) -> str:
@@ -2782,9 +3000,10 @@ def _card_body(kind: str, item: dict) -> str:
   return text
 
 
-def card_blocks(kind: str, item: dict) -> list:
+def card_blocks(kind: str, item: dict, link: str = "") -> list:
   """The message with the owner's buttons: Approve and Decline, or one button
-  per option and None of these for a choice."""
+  per option and None of these for a choice. ``link``, when given, is where
+  the owner can answer it in Möbius instead."""
   value = f"{kind}:{item['id']}"
 
   def button(action_id: str, text: str, style: str = "") -> dict:
@@ -2804,6 +3023,8 @@ def card_blocks(kind: str, item: dict) -> list:
     note = (f"{button_label(item, 'approve')} tells Möbius to do this now. "
             "Only people with full access can answer."
             if kind == SUGGESTION else "Only people with full access can answer.")
+  if link:
+    note += f" Or answer it in Möbius: <{link}|Open in Möbius>"
   return [
     {"type": "markdown", "text": _card_text(kind, item)},
     {"type": "actions", "block_id": f"mobius_card_{item['id']}", "elements": elements},

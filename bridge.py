@@ -88,7 +88,7 @@ REPLY_BANDS = ((30, "30s"), (60, "1m"), (120, "2m"), (300, "5m"))
 # How long a finished chat's runs may take to report their tokens and cost.
 SPEND_SETTLE_SECONDS = 3600
 SEEN_KEEP = 500
-SCHEDULE_OWNER_FILE = "schedule-owner.json"  # {"paused", "deleted", "full": [ids]}, written only by the window
+SCHEDULE_OWNER_FILE = "schedule-owner.json"  # {"paused", "deleted", "full": [ids], "run_now": {id: ms}}, written only by the window
 SCHEDULE_TICK_SECONDS = 30
 SCHEDULE_AGENT_SECONDS = 60 * 60   # how long a scheduled run may take to write its post
 APPROVALS_FILE = "approvals.json"              # Limited people's requests for the owner and their outcome, written only by this job
@@ -529,7 +529,7 @@ class State:
     self.data.setdefault("watch", {})           # channel id -> buffer, counts, pending look
     self.data.setdefault("approvals", {})       # id -> a Limited person's request for the owner
     self.data.setdefault("suggestions", {})     # id -> an action a full chat suggested, for the owner's buttons
-    self.data.setdefault("offered", {})         # thread scope -> when the bot offered help there
+    self.data.setdefault("offered", {})         # thread scope -> when the bot invited replies there
     self.data.setdefault("offered_prs", {})     # channel id -> {owner/repo#n: when a review was offered}
     self.data.setdefault("releases", {})        # watch id -> {sha, checked_at, posted_at, last, problem}
     self.data.setdefault("learn", {})           # channel id -> {read_from, last_run, more, failed, pending, last}
@@ -583,6 +583,15 @@ class State:
       return True
     self.data["seen"] = (self.data["seen"] + [key])[-SEEN_KEEP:]
     return False
+
+  def invite_replies(self, team: str, channel: str, thread_ts: str) -> None:
+    # A reply starts a normal chat at the writer's access level; it never
+    # resumes the scheduled or read-along run that produced the post.
+    offered = self.data["offered"]
+    offered[f"slack:{team}:{channel}:{thread_ts}"] = time.time()
+    for scope in sorted(offered, key=offered.get)[:max(0, len(offered) - 300)]:
+      offered.pop(scope)
+    self.save()
 
   def log(self, **entry) -> None:
     entry["at"] = int(time.time())
@@ -712,6 +721,7 @@ class Bridge:
     self.watchers: dict[str, asyncio.Task] = {}
     self.inflight: set[asyncio.Task] = set()
     self.schedule_tasks: dict[str, asyncio.Task] = {}
+    self.schedules_checked = False  # a full schedule check has run since this bridge started
     self._users: dict[str, tuple[float, dict]] = {}
     self._people: tuple[float, list] | None = None  # (when, users.list members)
     self._channels: dict[str, tuple[float, str, bool]] = {}  # id -> (read at, name, shared outside)
@@ -967,9 +977,11 @@ class Bridge:
       self.state.save()
       await self.publish_requests()
 
-  async def post(self, channel: str, thread_ts: str, markdown: str, replace_ts: str = "") -> None:
+  async def post(self, channel: str, thread_ts: str, markdown: str, replace_ts: str = "",
+                 *, invite_replies: bool = False) -> None:
     """Post an answer into the thread. With ``replace_ts`` its first message
-    takes the place of that one (the answer's in-progress message)."""
+    takes the place of that one (the answer's in-progress message).
+    A scheduled post can invite replies to each new root Slack creates."""
     markdown = core.absolute_links(markdown, self.origin)
     for part in core.split_markdown(markdown) or ["(empty reply)"]:
       messages = core.message_blocks(part)
@@ -987,14 +999,17 @@ class Bridge:
           if await self.replace(ts, message, source):
             continue
         try:
-          await self.slack("chat.postMessage", message, as_json=True)
+          posted = await self.slack("chat.postMessage", message, as_json=True)
         except SlackError as exc:
           if not source or "ratelimited" in str(exc):
             raise
           # Slack refused a table block: that message as Markdown instead.
           self.state.log(where=channel, outcome="table post refused", detail=str(exc)[:200])
           message["blocks"] = [{"type": "markdown", "text": source}]
-          await self.slack("chat.postMessage", message, as_json=True)
+          posted = await self.slack("chat.postMessage", message, as_json=True)
+        if invite_replies and not thread_ts and posted.get("ts") and self.team_id:
+          # Slack can open a DM for a user ID and return its actual channel ID.
+          self.state.invite_replies(self.team_id, posted.get("channel") or channel, posted["ts"])
 
   async def replace(self, ts: str, message: dict, source: str) -> bool:
     """Edit the in-progress message into ``message``. When Slack won't, the
@@ -1112,6 +1127,20 @@ class Bridge:
       yield (decision["key"], thread["channel"], thread["thread_ts"],
              LESSON_DECISION_MESSAGES[decision["status"]])
 
+  async def thread_deleted(self, channel: str, thread_ts: str) -> bool:
+    """Whether a thread's root message is gone. Slack doesn't refuse a reply
+    to a deleted root; it posts the reply to the channel instead. Only a
+    clear answer counts: if Slack won't say, the thread is assumed to be there."""
+    try:
+      got = await self.slack("conversations.replies",
+                             {"channel": channel, "ts": thread_ts, "limit": 1})
+    except SlackError as exc:
+      if str(exc) == "ratelimited":
+        raise
+      return str(exc).endswith(("thread_not_found", "message_not_found"))
+    root = next(iter(got.get("messages") or []), None)
+    return bool(root) and (root.get("ts") != thread_ts or root.get("subtype") == "tombstone")
+
   async def deliver_review_completions(self) -> None:
     # The original chat may have gone idle hours ago. Its persisted thread
     # mapping, not a model-chosen channel or a guessed PR match, is the address.
@@ -1145,7 +1174,13 @@ class Bridge:
         if key in receipts:
           continue
         try:
-          await self.post(channel, thread_ts, message)
+          if await self.thread_deleted(channel, thread_ts):
+            # Slack turns a reply to a deleted root into a new channel
+            # message, so a notice for a vanished thread is settled unsent.
+            self.state.log(where=channel, outcome="review reply skipped",
+                           detail="the Slack thread it belonged to was deleted")
+          else:
+            await self.post(channel, thread_ts, message)
         except SlackError as exc:
           self.state.log(outcome="review reply failed", detail=str(exc)[:200])
           self.state.save()
@@ -1311,7 +1346,7 @@ class Bridge:
     if require_mention and not self.state.thread_replies_enabled(msg.channel, msg.thread_ts):
       return
     user = await self.user(msg.user)
-    policy = await self.policy(msg, user)
+    policy = await self.policy(msg.user, user)
     access, decisions = policy.access, policy.decisions
     if policy.problem == "reset":
       self.state.log(user=msg.user, name=core.display_name(user), where=await self.where(msg),
@@ -1338,7 +1373,7 @@ class Bridge:
     async with route_lock:
       command = core.thread_command(msg, self.bot_user)
       if command:
-        policy = await self.policy(msg, user)
+        policy = await self.policy(msg.user, user)
         if policy.access.allowed and not policy.problem:
           await self.set_thread_quiet(msg.channel, msg.thread_ts, command == "quiet")
       elif msg.mentioned or (
@@ -1395,23 +1430,24 @@ class Bridge:
           await self.forward(msg, user, policy.access.level, policy.decisions, policy.withheld)
         return
       except AudienceChanged:
-        policy = await self.policy(msg, user)
+        policy = await self.policy(msg.user, user)
     self.state.log(user=msg.user, name=core.display_name(user), where=await self.where(msg),
                    outcome="refused", detail="access or who may use integrations kept changing")
     self.state.save()
     await self.post(msg.channel, msg.thread_ts, CHECK_FAILED)
 
-  async def policy(self, msg: core.Incoming, user: dict) -> Policy:
-    """The current decision for this sender, read fresh: a deleted Slack
+  async def policy(self, uid: str, user: dict) -> Policy:
+    """The current decision for this Slack user, read fresh: a deleted Slack
     app's reset under way first (nothing is sent until it is done, so a
     half-cleared Team list or audience never decides), then the Team page's
-    access, then at Full who may use each integration."""
+    access, then at Full who may use each integration. Every path that
+    admits someone (a message, a schedule edit) goes through here."""
     if await self.reset_pending():
       return Policy(core.Access(False, CHECK_FAILED), None, problem="reset")
     decisions = await self.access()
     if decisions is None:
       return Policy(core.Access(False, CHECK_FAILED), None)
-    asked = (self.state.data.get("requests") or {}).get(msg.user) or {}
+    asked = (self.state.data.get("requests") or {}).get(uid) or {}
     pending = bool(asked) and not asked.get("resolved")
     access = core.decide_access(user, decisions, requested=pending, team=self.team_id)
     if not access.allowed or access.level != core.FULL:
@@ -1419,7 +1455,7 @@ class Bridge:
     audiences = await self.integration_audiences()
     if audiences is None:
       return Policy(access, decisions, problem="audience")
-    return Policy(access, decisions, core.withheld_integrations(audiences, msg.user))
+    return Policy(access, decisions, core.withheld_integrations(audiences, uid))
 
   async def reset_pending(self) -> bool:
     """Whether TEAM_RESET_FILE names a reset the job hasn't finished (no
@@ -1469,7 +1505,7 @@ class Bridge:
     async def still_chosen() -> None:
       # Lookups and attachments may have taken a while: a turn goes only
       # under the access and integrations its person has at the moment it is sent.
-      now = await self.policy(msg, user)
+      now = await self.policy(msg.user, user)
       if (now.problem or not now.access.allowed or now.access.level != level
           or now.withheld != tuple(withheld)):
         raise AudienceChanged()
@@ -1541,7 +1577,9 @@ class Bridge:
                       INTEGRATIONS_LIMIT_UNAVAILABLE if kept else
                       "Möbius couldn't take this request right now. Please try again shortly.")
       return
-    thread.setdefault("pending", []).append({"ts": msg.ts})
+    thread.setdefault("pending", []).append({
+      "ts": msg.ts, "cid": cid, "user": msg.user, "name": core.display_name(user),
+    })
     if "people" in thread and msg.user not in thread["people"]:
       thread["people"].append(msg.user)
     # Who asked last and where: a schedule set up in this turn posts there.
@@ -1653,19 +1691,19 @@ class Bridge:
                             + self.link_suffix(chat_id))
           return
         continue
-      text = await self.apply_schedule_blocks(thread, reply.text)
+      text = await self.apply_schedule_blocks(thread, reply.text, request_cid=reply.request_cid)
       text = await self.apply_memory_blocks(thread, text)
       text, asked = await self.apply_ask_blocks(thread, text)
       text, suggested = self.apply_suggest_blocks(scope, thread, text)
       cards = [(core.APPROVAL, item) for item in asked] + [(core.SUGGESTION, item) for item in suggested]
-      if not text and not cards:
-        text = "(no written answer)"
       if waiting_for_approval:
         text += ("\n\n_Waiting for the Möbius owner to approve this in Möbius._"
                  + self.approval_link_suffix(chat_id))
       if reply.asks_owner or chat.get("pending_question_id"):
         text += ("\n\n_Waiting for the Möbius owner to answer a question in Möbius._"
                  + self.link_suffix(chat_id))
+      if not text and not cards and not reply.files and reply.failed:
+        text = "Möbius couldn't finish this request." + self.link_suffix(chat_id)
       thread["posted"] = (list(posted) + [reply.message_id])[-50:]
       if reply.asks_owner or owner_pending:
         thread["owner_wait"] = True  # this answer's time is the owner's, not the bot's
@@ -1679,7 +1717,8 @@ class Bridge:
         self.state.save()
         continue  # the owner's answer starts another turn; keep following it
       await self.finish(scope, text, reply.files, cards,
-                        answered_by=(chat.get("effective_agent_settings") or {}).get("model") or "")
+                        answered_by=((chat.get("effective_agent_settings") or {}).get("model") or "")
+                        if (text or cards or reply.files) and not reply.failed else None)
       return
     await self.finish(scope, "Stopped waiting for Möbius to answer." + self.link_suffix(chat_id))
 
@@ -1705,7 +1744,7 @@ class Bridge:
     thread.pop("owner_wait", None)
     self.note_spend(thread["chat_id"], "requests", scope)
     live_ts = (thread.pop("stream", None) or {}).get("ts", "")
-    if text:  # empty when the whole answer was a suggestion, posted as its card
+    if text:
       try:
         await self.post(thread["channel"], thread["thread_ts"], text, replace_ts=live_ts)
       except SlackError as exc:
@@ -1809,7 +1848,28 @@ class Bridge:
   def schedule_run(self, sid: str) -> dict:
     return self.state.data["schedule_runs"].setdefault(sid, {})
 
-  async def apply_schedule_blocks(self, thread: dict, text: str) -> str:
+  async def schedule_editor(self, thread: dict, request_cid: str) -> core.ScheduleEditor | None:
+    """Bind the edit to an actual Slack sender, never to the last person in a
+    shared thread or to the approver of a different action."""
+    request = next((p for p in thread.get("pending") or [] if request_cid
+                    and p.get("cid") == request_cid), None)
+    if thread.get("approval") or not request or not request.get("user"):
+      return None
+    uid = request["user"]
+    # Möbius splits a turn when someone writes mid-answer, so the answer is
+    # credited to whoever spoke last. Edit only when one person asked it all.
+    if any(p.get("user") != uid for p in thread.get("pending") or []):
+      return None
+    policy = await self.policy(uid, await self.user(uid))
+    if not policy.access.allowed or policy.problem:
+      return None
+    choices = await self.owner_schedule_choices()
+    if choices is None:
+      return None
+    level = core.FULL if policy.access.level == thread.get("level") == core.FULL else core.LIMITED
+    return core.ScheduleEditor(uid, level, choices, request["name"])
+
+  async def apply_schedule_blocks(self, thread: dict, text: str, *, request_cid: str = "") -> str:
     """Carry out the schedule blocks in an answer before it reaches Slack."""
     if "mobius-schedule" not in text:
       return text
@@ -1827,9 +1887,24 @@ class Bridge:
     targets = {raw: await self.schedule_target(raw, origin.user)
                for raw in core.requested_channels(text)}
     people = {raw: await self.schedule_person(raw, origin) for raw in core.requested_people(text)}
+    editor = None
+    if core.requested_schedule_edit(text):
+      try:
+        editor = await self.schedule_editor(thread, request_cid)
+      except (SlackError, OSError):
+        pass  # An unverifiable sender or owner decision cannot authorize an edit.
+    edit_targets, edit_people = {}, {}
+    if editor is not None:
+      # Moving a schedule is checked for the person who asked for the edit.
+      as_editor = core.ScheduleOrigin(channel=origin.channel, where=origin.where,
+                                      user=editor.user, user_name=editor.name, level=editor.level)
+      edit_targets = {raw: await self.schedule_target(raw, editor.user)
+                      for raw in core.requested_channels(text, "edit")}
+      edit_people = {raw: await self.schedule_person(raw, as_editor)
+                     for raw in core.requested_people(text, "edit")}
     text, schedules, changes = core.apply_schedule_blocks(
       text, origin, self.schedules, lambda: uuid.uuid4().hex[:8], int(time.time() * 1000),
-      targets, people)
+      targets, people, editor=editor, edit_targets=edit_targets, edit_people=edit_people)
     if not changes:
       return text
     self.state.data["schedules"] = schedules
@@ -1838,14 +1913,18 @@ class Bridge:
       if change.kind == "removed":
         self.state.data["schedule_runs"].pop(item["id"], None)
         self.stop_schedule_task(item["id"])
-      self.state.log(name=origin.user_name, where=origin.where, outcome=f"schedule {change.kind}",
+      actor = editor.name if change.kind == "edited" else origin.user_name
+      self.state.log(name=actor, where=origin.where, outcome=f"schedule {change.kind}",
                      detail=f"{item['title']}: {core.describe_when(item)}")
     self.state.save()
     await self.publish_schedules()
     for change in changes:
       item = change.schedule
-      verb = "scheduled" if change.kind == "added" else "stopped"
-      body = f"{origin.user_name} {verb} “{item['title']}” in {item.get('where')}"
+      verb = {"added": "scheduled", "edited": "edited", "removed": "stopped"}[change.kind]
+      actor = editor.name if change.kind == "edited" else origin.user_name
+      body = f"{actor} {verb} “{item['title']}” in {item.get('where')}"
+      if change.moved_from:
+        body += f" (moved from {change.moved_from})"
       if change.kind == "added" and change.elsewhere:
         body += f" (from {item.get('asked_where')})"
       body += f": {core.describe_when(item)}." if change.kind == "added" else "."
@@ -1977,7 +2056,7 @@ class Bridge:
     for item in self.schedules:
       run = runs.get(item["id"]) or {}
       listed.append({**item, "when": core.describe_when(item), "last": run.get("last"),
-                     "running": bool(run.get("pending"))})
+                     "running": bool(run.get("pending")), "run_now_seen": run.get("run_now") or 0})
     await asyncio.to_thread(
       self.api.request, "PUT", f"/api/storage/apps/{self.api.app_id}/{core.SCHEDULES_FILE}",
       {"schedules": listed, "updated_at": int(time.time())})
@@ -2065,11 +2144,16 @@ class Bridge:
         self.stop_schedule_task(sid)  # a post being written is never posted
       self.state.save()
       await self.publish_schedules()
-    for item in self.schedules:
-      sid = item["id"]
+    for sid in [item["id"] for item in self.schedules]:
+      # Publishing another schedule's status can yield to a Slack edit.
+      item = next((s for s in self.schedules if s["id"] == sid), None)
+      if item is None:
+        continue
       task = self.schedule_tasks.get(sid)
       if task and not task.done():
         continue  # it checks the owner's choices again just before posting
+      if await self.take_run_now(item, choices, sid in paused, now):
+        continue
       missed = core.one_time_missed(item, float(self.schedule_run(sid).get("slot") or 0), now)
       if missed is not None and not self.schedule_run(sid).get("pending"):
         await self.schedule_missed(item, missed, now=now)
@@ -2096,6 +2180,39 @@ class Bridge:
       run["slot"] = slot  # claimed before it starts, so it is never posted twice
       self.state.save()
       self.start_schedule_task(item)
+    self.schedules_checked = True
+
+  async def take_run_now(self, item: dict, choices: dict, paused: bool, now: float) -> bool:
+    """Start one extra run when the owner pressed Run now in the window. Each
+    press runs at most once; a press while the schedule is paused or already
+    running, or one the bridge only sees long after (it wasn't running), is
+    dropped. The schedule itself is unchanged, except that a one-time post
+    that went out early is not sent again at its moment."""
+    sid = item["id"]
+    asked = core.run_now_asked(choices, sid)
+    run = self.schedule_run(sid)
+    if asked <= float(run.get("run_now") or 0):
+      return False
+    run["run_now"] = asked  # seen before anything else: one press is one run
+    # A new press seen after a full check was made since then, while this
+    # bridge ran, whatever the device's clock said. Only one waiting when it
+    # starts may be from while it was off, so only that one is timed by the
+    # press, which is the device's clock.
+    late = not self.schedules_checked and now - asked / 1000 > core.SCHEDULE_CATCH_UP_SECONDS
+    if paused or run.get("pending") or late:
+      self.state.log(where=item.get("where"), outcome="run now dropped",
+                     detail=f"{item['title']}: " + ("it is paused" if paused else "it was already running"
+                                                   if run.get("pending") else "Slack Bridge wasn't running then"))
+      self.state.save()
+      await self.publish_schedules()
+      return False
+    moment = core.one_time_slot(item)
+    if moment is not None:
+      run["slot"] = max(float(run.get("slot") or 0), moment)
+    self.state.log(where=item.get("where"), outcome="run now", detail=item["title"])
+    self.state.save()
+    self.start_schedule_task(item)
+    return True
 
   async def schedule_missed(self, item: dict, slot: float, now: float) -> None:
     """Record a one-time post whose moment went by without it running, so it
@@ -2213,8 +2330,10 @@ class Bridge:
       elif text.upper().startswith(core.SCHEDULE_SKIP):
         record.update(outcome="skipped", detail=text[len(core.SCHEDULE_SKIP):].strip()[:200])
       else:
-        await self.check_recipient(item)  # again: writing the post takes a while
-        await self.post(item["channel"], "", core.post_text(item, text))
+        # Writing the post takes a while: it may have been moved meanwhile.
+        item = next((s for s in self.schedules if s.get("id") == sid), item)
+        await self.check_recipient(item)
+        await self.post(item["channel"], "", core.post_text(item, text), invite_replies=True)
         record["outcome"] = "posted"
         run["last_text"] = text[:6000]
     except asyncio.CancelledError:
@@ -2519,9 +2638,11 @@ class Bridge:
 
   async def post_cards(self, thread: dict, cards) -> None:
     """Post each pending decision in its thread with the owner's buttons."""
+    app_link = f"{self.origin}/shell/?app={self.api.app_id}" if self.origin else ""
     for kind, item in cards:
+      link = app_link if kind == core.APPROVAL else ""  # approvals also wait on the app's Approvals page
       message = {"channel": thread["channel"], "text": core.card_fallback(kind, item),
-                 "blocks": core.card_blocks(kind, item), "unfurl_links": False}
+                 "blocks": core.card_blocks(kind, item, link), "unfurl_links": False}
       if thread.get("thread_ts"):
         message["thread_ts"] = thread["thread_ts"]
       try:
@@ -2729,12 +2850,22 @@ class Bridge:
       except (SlackError, ValueError):
         pass
     if not msg.is_dm:
+      # Slack can refuse conversations.replies for a channel while still
+      # allowing history. For a bot invitation, recover its published root
+      # from history without transferring the scheduled chat's transcript.
+      include_root = (msg.thread_ts != msg.ts and msg.scope in self.state.data["offered"]
+                      and not any(m.get("ts") == msg.thread_ts for m in thread))
       try:
         got = await self.slack("conversations.history", {
-          "channel": msg.channel, "latest": msg.thread_ts, "inclusive": "false",
+          "channel": msg.channel, "latest": msg.thread_ts, "inclusive": "true" if include_root else "false",
           "oldest": str(int(time.time() - core.CONTEXT_OLDEST_SECONDS)),
-          "limit": core.CONTEXT_RECENT})
-        recent = list(reversed(got.get("messages") or []))
+          "limit": core.CONTEXT_RECENT + int(include_root)})
+        for m in got.get("messages") or []:
+          if include_root and m.get("ts") == msg.thread_ts:
+            thread.insert(0, m)
+          else:
+            recent.append(m)
+        recent = list(reversed(recent[:core.CONTEXT_RECENT]))
       except SlackError:
         pass
     thread = await self.readable(thread, decisions)
@@ -3317,7 +3448,7 @@ class Bridge:
       else:
         thread_ts = threads[offer[0]]
         await self.post(channel, thread_ts, offer[1] + core.OFFER_FOOTER)
-        self.state.data["offered"][f"slack:{self.team_id}:{channel}:{thread_ts}"] = int(time.time())
+        self.state.invite_replies(self.team_id, channel, thread_ts)
         if pr:
           self.remember_offered_pr(channel, pr)
           w["review_offers"] = w.get("review_offers", 0) + 1
@@ -3350,10 +3481,6 @@ class Bridge:
     w.pop("pending", None)
     w["last"] = record
     self.note_spend(record.get("chat_id"), "reading")
-    offered = self.state.data["offered"]
-    if len(offered) > 300:  # keep the newest offered threads
-      for scope in sorted(offered, key=offered.get)[:len(offered) - 300]:
-        offered.pop(scope)
     self.state.log(where=where, chat_id=record.get("chat_id"), outcome=f"watching: {record['outcome']}",
                    detail=record.get("detail", ""))
     self.state.save()
@@ -3840,20 +3967,47 @@ async def watch_setup(bridge: Bridge, start) -> None:
       return
 
 
-async def hold(bridge: Bridge, deadline: float, setup, connect=None) -> bool:
-  """Hold the Socket Mode connection until the run's deadline, or until the
-  window's Slack setup changes (True then). The socket's own errors raise."""
-  socket = asyncio.create_task(socket_loop(bridge, deadline, connect))
-  changed = asyncio.create_task(watch_setup(bridge, setup))
+def applied_version(api) -> str | None:
+  """Which accepted copy of the app's code Möbius starts jobs from now, or None
+  when it can't be read. A run keeps the copy it started with, and a file
+  merely saved mid-edit never changes this: only an applied version does."""
   try:
-    await asyncio.wait({socket, changed}, return_when=asyncio.FIRST_COMPLETED)
+    status, _, payload = api.request("GET", f"/api/apps/{api.app_id}/job-context", timeout=15)
+    found = json.loads(payload).get("runtime_dir") if status == 200 else None
+  except Exception:  # noqa: BLE001 - unknown: never a reason to hand over
+    return None
+  return found if isinstance(found, str) and found else None
+
+
+async def watch_update(bridge: Bridge, start: str | None) -> None:
+  """Return once a newer version of the app is applied, so the next run, a
+  minute later, runs the new code instead of this one holding on to the old
+  code until the run's end. A read that fails is skipped."""
+  while True:
+    await asyncio.sleep(SETUP_POLL_SECONDS)
+    now = await asyncio.to_thread(applied_version, bridge.api)
+    if start is None:
+      start = now
+    elif now is not None and now != start:
+      return
+
+
+async def hold(bridge: Bridge, deadline: float, setup, connect=None, version: str | None = None) -> str:
+  """Hold the Socket Mode connection until the run's deadline (""), until the
+  window's Slack setup changes ("setup"), or until a newer version of the app
+  is applied ("update"). The socket's own errors raise."""
+  socket = asyncio.create_task(socket_loop(bridge, deadline, connect))
+  watchers = {asyncio.create_task(watch_setup(bridge, setup)): "setup",
+              asyncio.create_task(watch_update(bridge, version)): "update"}
+  try:
+    await asyncio.wait({socket, *watchers}, return_when=asyncio.FIRST_COMPLETED)
   finally:
-    for task in (socket, changed):
+    for task in (socket, *watchers):
       task.cancel()
-    await asyncio.gather(socket, changed, return_exceptions=True)
+    await asyncio.gather(socket, *watchers, return_exceptions=True)
   if not socket.cancelled() and socket.exception():
     raise socket.exception()
-  return changed.done() and not changed.cancelled()
+  return next((why for task, why in watchers.items() if task.done() and not task.cancelled()), "")
 
 
 async def heartbeat(bridge: Bridge) -> None:
@@ -4062,6 +4216,8 @@ async def run(api: Mobius, state: State, origin: str) -> int:
     await bridge.greet_installer()
   except Exception as exc:  # noqa: BLE001 - tried again next run
     state.log(outcome="error", detail=f"greeting who added the app: {str(exc)[:200]}")
+  # The app version this run's code came from: a newer one applied hands over (watch_update).
+  version = await asyncio.to_thread(applied_version, api)
   beat = asyncio.create_task(heartbeat(bridge))
   decisions = asyncio.create_task(watch_decisions(bridge))
   scheduled = asyncio.create_task(run_schedules(bridge))
@@ -4070,8 +4226,11 @@ async def run(api: Mobius, state: State, origin: str) -> int:
   learning = asyncio.create_task(learn_channels(bridge))
   stopped = None  # the status a run that can't go on leaves for the window
   try:
-    if await hold(bridge, time.time() + RUN_SECONDS, setup):
+    why = await hold(bridge, time.time() + RUN_SECONDS, setup, version=version)
+    if why == "setup":
       state.log(outcome="reconnecting", detail="The Slack app setup changed in the window; connecting with it.")
+    elif why == "update":
+      state.log(outcome="reconnecting", detail="A new version of Slack Bridge was applied; reconnecting with it.")
   except VaultDenied as exc:
     stopped = {"state": "needs_keys", "detail": str(exc)[:200]}
   except SlackError as exc:  # a dead token: the next run reports it again and waits

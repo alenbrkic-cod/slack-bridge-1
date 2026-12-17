@@ -439,7 +439,7 @@ def test_a_setup_change_ends_the_hold_and_an_unchanged_one_keeps_it(tmp_path, mo
     api.setup = ("new app signed in",)
     return await asyncio.wait_for(task, 1)
 
-  assert asyncio.run(changes_soon()) is True
+  assert asyncio.run(changes_soon()) == "setup"
 
 
 def test_the_hold_ends_with_the_run_and_passes_the_sockets_errors_on(tmp_path, monkeypatch):
@@ -450,7 +450,7 @@ def test_the_hold_ends_with_the_run_and_passes_the_sockets_errors_on(tmp_path, m
     return None
 
   monkeypatch.setattr(bridge, "socket_loop", ends)
-  assert asyncio.run(bridge.hold(b, 0, ("same",))) is False
+  assert asyncio.run(bridge.hold(b, 0, ("same",))) == ""
 
   async def dies(bridge_, deadline, connect=None):
     raise bridge.SlackError("apps.connections.open: invalid_auth")
@@ -474,3 +474,29 @@ def test_with_no_starting_setup_the_first_good_read_becomes_it(tmp_path, monkeyp
 
   api.setup_marks = marks
   asyncio.run(asyncio.wait_for(bridge.watch_setup(b, None), 1))   # returns at ("b",)
+
+
+def test_a_newly_applied_version_ends_the_hold_so_the_next_run_uses_it(tmp_path, monkeypatch):
+  from test_bridge import make
+  monkeypatch.setattr(bridge, "SETUP_POLL_SECONDS", 0.01)
+  api, b = make(tmp_path)
+  api.setup = ("same",)
+  applied = ["v1"]
+  monkeypatch.setattr(bridge, "applied_version", lambda api: applied[0])
+
+  async def forever(bridge_, deadline, connect=None):
+    await asyncio.sleep(3600)
+
+  monkeypatch.setattr(bridge, "socket_loop", forever)
+
+  async def updates_soon():
+    task = asyncio.create_task(bridge.hold(b, 0, ("same",), version="v1"))
+    await asyncio.sleep(0.05)
+    assert not task.done()                     # same version: still holding
+    applied[0] = None                          # unreadable: never a reason to hand over
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    applied[0] = "v2"
+    return await asyncio.wait_for(task, 1)
+
+  assert asyncio.run(updates_soon()) == "update"
