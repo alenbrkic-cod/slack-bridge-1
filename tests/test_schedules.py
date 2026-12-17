@@ -1082,6 +1082,15 @@ def test_hourly_refuses_a_single_date_or_time(extra):
   assert schedules == [] and "omit time and date" in text
 
 
+def test_giving_an_hourly_schedule_a_time_says_how_to_make_it_daily():
+  _, schedules, _ = apply(block(HOURLY))
+  text, updated, changes = edit({"id": "s1", "time": "10:00"}, schedules)
+  assert updated == schedules and changes == []
+  assert "set cadence to daily to give it a time" in text
+  _, [daily], _ = edit({"id": "s1", "time": "10:00", "cadence": "daily"}, schedules)
+  assert daily["time"] == "10:00" and "cadence" not in daily
+
+
 def test_switching_to_hourly_keeps_identity_and_does_not_backfill():
   _, [daily], _ = apply(block(DAILY))
   changed_at = int(at("2026-11-30T09:10") * 1000)

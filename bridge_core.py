@@ -1662,7 +1662,8 @@ def _schedule_fields(cmd: dict, now_ms: int) -> dict:
     raise ValueError("cadence must be daily or hourly")
   hourly = cadence == "hourly"
   if hourly and (cmd.get("time") is not None or cmd.get("date") is not None):
-    raise ValueError("hourly schedules run at the top of the hour; omit time and date")
+    raise ValueError("hourly schedules run at the top of the hour; omit time and date, "
+                     "or set cadence to daily to give it a time")
   match = _TIME.fullmatch(str(cmd.get("time") or "").strip())
   if not hourly and not match:
     raise ValueError("time must be 24-hour HH:MM")
